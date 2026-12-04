@@ -1,4 +1,4 @@
-name: Sync Device SVGs
+name: Sync Device Images
 
 on:
   schedule:
@@ -7,155 +7,68 @@ on:
   workflow_dispatch:
     # Allow manual triggering
 
+# main only takes changes through a pull request, so the run opens one.
+permissions:
+  contents: write
+  pull-requests: write
+
 jobs:
   sync-device-svgs:
     runs-on: ubuntu-latest
-    
+
     steps:
     - name: Checkout repository
       uses: actions/checkout@v4
       with:
         token: ${{ secrets.GITHUB_TOKEN }}
-        
-    - name: Setup Node.js
-      uses: actions/setup-node@v4
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
       with:
-        node-version: '18'
-        
-    - name: Install dependencies
+        python-version: '3.11'
+
+    - name: Sync device images, 3D models and hardware catalog
+      # Write to the bundled resource location the app loads at runtime
+      # (the Bundle "images" subdirectory + DeviceHardware.json; see MeshtasticAPI).
+      # --force ignores the cached API hash so the committed snapshot always matches
+      # the upstream device hardware API.
       run: |
-        npm install -g svgo
-        
-    - name: Download and process SVGs
-      run: |
-        #!/bin/bash
-        set -e
-        
-        # Create temporary directory
-        mkdir -p temp_svgs
-        cd temp_svgs
-        
-        # Clone web-flasher repo (shallow clone for speed)
-        git clone --depth 1 https://github.com/meshtastic/web-flasher.git
-        
-        # Navigate to SVG directory
-        cd web-flasher/public/img/devices
-        
-        # Create output directory
-        mkdir -p ../../../../processed_svgs
-        
-        # Process each SVG file
-        for svg_file in *.svg; do
-          if [ -f "$svg_file" ]; then
-            # Get filename without extension
-            filename=$(basename "$svg_file" .svg)
-            
-            # Optimize SVG
-            svgo "$svg_file" --output "../../../../processed_svgs/${filename}.svg"
-            
-            echo "Processed: $filename"
-          fi
-        done
-        
-        cd ../../../../
-        ls -la processed_svgs/
-        
-    - name: Update Xcode Assets
-      run: |
-        #!/bin/bash
-        set -e
-        
-        ASSETS_DIR="Meshtastic/Assets.xcassets"
-        
-        # Ensure assets directory exists
-        mkdir -p "$ASSETS_DIR"
-        
-        # Process each SVG
-        for svg_file in processed_svgs/*.svg; do
-          if [ -f "$svg_file" ]; then
-            # Get filename without extension
-            filename=$(basename "$svg_file" .svg)
-            
-            # Create imageset directory
-            imageset_dir="${ASSETS_DIR}/${filename}.imageset"
-            mkdir -p "$imageset_dir"
-            
-            # Copy SVG to imageset
-            cp "$svg_file" "${imageset_dir}/${filename}.svg"
-            
-            # Create Contents.json for the imageset
-            cat > "${imageset_dir}/Contents.json" << EOF
-        {
-          "images" : [
-            {
-              "filename" : "${filename}.svg",
-              "idiom" : "universal"
-            }
-          ],
-          "info" : {
-            "author" : "xcode",
-            "version" : 1
-          },
-          "properties" : {
-            "preserves-vector-representation" : true
-          }
-        }
-        EOF
-            
-            echo "Created imageset: ${filename}"
-          fi
-        done
-        
-    - name: Check for changes
-      id: check_changes
-      run: |
-        if git diff --quiet; then
-          echo "has_changes=false" >> $GITHUB_OUTPUT
-        else
-          echo "has_changes=true" >> $GITHUB_OUTPUT
-        fi
-        
-    - name: Commit and push changes
-      if: steps.check_changes.outputs.has_changes == 'true'
-      run: |
-        git config --local user.email "action@github.com"
-        git config --local user.name "GitHub Action"
-        git add Meshtastic/Assets.xcassets/
-        git commit -m "🤖 Sync device SVGs from web-flasher repo
-        
-        - Updated device images from meshtastic/web-flasher
-        - Automatically synced on $(date -u)
-        - Source: https://github.com/meshtastic/web-flasher/tree/main/public/img/devices"
-        git push
-        
-    - name: Create PR (alternative to direct push)
-      if: steps.check_changes.outputs.has_changes == 'true' && false  # Set to true if you prefer PRs
-      uses: peter-evans/create-pull-request@v5
+        python3 scripts/download_images.py \
+          --output-dir "Meshtastic/Resources/images" \
+          --output-json "Meshtastic/Resources/DeviceHardware.json" \
+          --models-dir "Meshtastic/Resources/DeviceModels" \
+          --force \
+          --require-api \
+          --verbose
+
+    - name: Open or update the pull request
+      id: pr
+      # Opens a PR only when files are new, updated or removed. Later runs update the
+      # same branch, and the PR is closed if main catches up.
+      uses: peter-evans/create-pull-request@22a9089034f40e5a961c8808d113e2c98fb63676 # v7.0.11
       with:
         token: ${{ secrets.GITHUB_TOKEN }}
-        commit-message: "🤖 Sync device SVGs from web-flasher repo"
-        title: "Sync device SVGs from web-flasher"
+        commit-message: "Sync device images and hardware list"
+        title: "Sync device images and hardware list"
         body: |
-          This PR automatically syncs device SVG images from the [meshtastic/web-flasher](https://github.com/meshtastic/web-flasher) repository.
-          
-          **Changes:**
-          - Updated device images from web-flasher repo
-          - Source: https://github.com/meshtastic/web-flasher/tree/main/public/img/devices
-          - Automatically generated on $(date -u)
-          
-          The SVGs have been optimized and converted to Xcode asset format.
-        branch: sync-device-svgs
+          Device images, 3D models and the hardware list refreshed from
+          https://api.meshtastic.org/resource/deviceHardware and the web flasher.
+
+          Opened by workflow run [#${{ github.run_number }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}).
+        branch: chore/sync-device-images
         delete-branch: true
-        
-    - name: Cleanup
-      if: always()
-      run: |
-        rm -rf temp_svgs processed_svgs
-        
+        add-paths: |
+          Meshtastic/Resources/images
+          Meshtastic/Resources/DeviceModels
+          Meshtastic/Resources/DeviceHardware.json
+
     - name: Summary
+      env:
+        OPERATION: ${{ steps.pr.outputs.pull-request-operation }}
+        PR_URL: ${{ steps.pr.outputs.pull-request-url }}
       run: |
-        if [ "${{ steps.check_changes.outputs.has_changes }}" == "true" ]; then
-          echo "✅ Device SVGs updated successfully"
-        else
-          echo "ℹ️ No changes detected - SVGs are up to date"
-        fi
+        case "$OPERATION" in
+          created|updated) echo "Device images and hardware list changed: $PR_URL ($OPERATION)" ;;
+          closed) echo "No differences from main; closed $PR_URL" ;;
+          *) echo "No changes; resources are up to date" ;;
+        esac

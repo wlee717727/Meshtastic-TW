@@ -75,10 +75,18 @@ struct IndoorAirQuality: View {
 				.padding([.leading, .trailing])
 			}
 		}
+		.contentShape(Rectangle())
 		.onTapGesture {
 			isLegendOpen.toggle()
 		}
-		.popover(isPresented: self.$isLegendOpen, arrowEdge: .bottom, content: {
+		.accessibilityElement(children: .combine)
+		.accessibilityLabel(String(localized: "Indoor Air Quality") + ", \(iaqEnum.description)")
+		.accessibilityValue(isLegendOpen ? String(localized: "Legend shown") : String(localized: "Legend hidden"))
+		.accessibilityAddTraits(.isButton)
+		.accessibilityAction {
+			isLegendOpen.toggle()
+		}
+		.hostedPopover(isPresented: self.$isLegendOpen, arrowEdge: .bottom, content: {
 			VStack(spacing: 0.5) {
 				IAQScale()
 			}

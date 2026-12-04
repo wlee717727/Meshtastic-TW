@@ -7,15 +7,15 @@
   <link rel="stylesheet" href="../assets/docs.css">
 </head>
 <body data-page="deep-links">
-<h1>Deep Links</h1>
+<h1 id="deep-links">Deep Links</h1>
 <p>The app registers the <code>meshtastic:///</code> URL scheme. Use <code>Router.route(url:)</code> to handle incoming URLs. Deep links work from Safari, Shortcuts, Siri Intents, and other apps.</p>
-<h2>Adding a New Deep Link</h2>
+<h2 id="adding-a-new-deep-link">Adding a New Deep Link</h2>
 <ol>
 <li>Add a case to the appropriate <code>*NavigationState</code> enum in <code>Meshtastic/Router/NavigationState.swift</code>.</li>
 <li>Update <code>Router</code>'s routing helpers in <code>Meshtastic/Router/Router.swift</code>.</li>
 <li>Document the URL in the table below.</li>
 </ol>
-<h2>Messages</h2>
+<h2 id="messages">Messages</h2>
 <table>
 <thead>
 <tr>
@@ -38,7 +38,7 @@
 </tr>
 </tbody>
 </table>
-<h2>Connect</h2>
+<h2 id="connect">Connect</h2>
 <table>
 <thead>
 <tr>
@@ -53,7 +53,7 @@
 </tr>
 </tbody>
 </table>
-<h2>Nodes</h2>
+<h2 id="nodes">Nodes</h2>
 <table>
 <thead>
 <tr>
@@ -72,7 +72,7 @@
 </tr>
 </tbody>
 </table>
-<h2>Map</h2>
+<h2 id="map">Map</h2>
 <table>
 <thead>
 <tr>
@@ -95,8 +95,10 @@
 </tr>
 </tbody>
 </table>
-<h2>Settings</h2>
-<p>No parameters are supported for settings URLs.</p>
+<h2 id="settings">Settings</h2>
+<p>Settings URLs take no query parameters. The only path variant is
+<code>localMeshDiscovery/history</code>, which opens Local Mesh Discovery directly to its
+history view.</p>
 <table>
 <thead>
 <tr>
@@ -116,6 +118,14 @@
 <tr>
 <td><a href="meshtastic:///settings/helpDocs"><code>meshtastic:///settings/helpDocs</code></a></td>
 <td>Help &amp; Documentation</td>
+</tr>
+<tr>
+<td><a href="meshtastic:///settings/localMeshDiscovery"><code>meshtastic:///settings/localMeshDiscovery</code></a></td>
+<td>Local Mesh Discovery</td>
+</tr>
+<tr>
+<td><a href="meshtastic:///settings/localMeshDiscovery/history"><code>meshtastic:///settings/localMeshDiscovery/history</code></a></td>
+<td>Local Mesh Discovery (history view)</td>
 </tr>
 <tr>
 <td><a href="meshtastic:///settings/routes"><code>meshtastic:///settings/routes</code></a></td>
@@ -226,10 +236,6 @@
 <td>Serial</td>
 </tr>
 <tr>
-<td><a href="meshtastic:///settings/statusMessage"><code>meshtastic:///settings/statusMessage</code></a></td>
-<td>Status Message</td>
-</tr>
-<tr>
 <td><a href="meshtastic:///settings/storeAndForward"><code>meshtastic:///settings/storeAndForward</code></a></td>
 <td>Store &amp; Forward</td>
 </tr>
@@ -243,7 +249,11 @@
 </tr>
 <tr>
 <td><a href="meshtastic:///settings/tak"><code>meshtastic:///settings/tak</code></a></td>
-<td>TAK Config</td>
+<td>TAK Server</td>
+</tr>
+<tr>
+<td><a href="meshtastic:///settings/takConfig"><code>meshtastic:///settings/takConfig</code></a></td>
+<td>TAK Module Config</td>
 </tr>
 <tr>
 <td><strong>Logging</strong></td>
@@ -258,16 +268,24 @@
 <td></td>
 </tr>
 <tr>
+<td><a href="meshtastic:///settings/backupManagement"><code>meshtastic:///settings/backupManagement</code></a></td>
+<td>Backup Management</td>
+</tr>
+<tr>
+<td><a href="meshtastic:///settings/coreDataBrowser"><code>meshtastic:///settings/coreDataBrowser</code></a></td>
+<td>Data Browser (DEBUG only)</td>
+</tr>
+<tr>
+<td><a href="meshtastic:///settings/deviceLinks"><code>meshtastic:///settings/deviceLinks</code></a></td>
+<td>Device Links</td>
+</tr>
+<tr>
 <td><a href="meshtastic:///settings/appFiles"><code>meshtastic:///settings/appFiles</code></a></td>
 <td>App Files</td>
 </tr>
 <tr>
 <td><a href="meshtastic:///settings/tools"><code>meshtastic:///settings/tools</code></a></td>
 <td>Tools (iOS 18+)</td>
-</tr>
-<tr>
-<td><a href="meshtastic:///settings/coreDataBrowser"><code>meshtastic:///settings/coreDataBrowser</code></a></td>
-<td>Data Browser (DEBUG only)</td>
 </tr>
 <tr>
 <td><a href="meshtastic:///settings/firmwareUpdates"><code>meshtastic:///settings/firmwareUpdates</code></a></td>

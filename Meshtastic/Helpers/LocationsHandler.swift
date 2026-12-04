@@ -16,6 +16,7 @@ import OSLog
 	static let shared = LocationsHandler()  // Create a single, shared instance of the object.
 	public var manager = CLLocationManager()
 	private var background: CLBackgroundActivitySession?
+	private var locationDeliveryStarted = false
 	var enableSmartPosition: Bool = UserDefaults.enableSmartPosition
 
 	@Published var locationsArray: [CLLocation] = [CLLocation]()
@@ -49,6 +50,14 @@ import OSLog
 	// This is an Optional to ensure it can be nilled out after use.
 	private var permissionContinuation: CheckedContinuation<CLAuthorizationStatus, Never>?
 
+	// The timeout task for the pending permission request. Cancelled when the request completes
+	// so a stale timeout cannot resume a later request's continuation.
+	private var permissionTimeoutTask: Task<Void, Never>?
+
+	// Identifies the current permission request so a stale timeout task can only
+	// resume the continuation of the request that created it.
+	private var permissionRequestID = 0
+
 	// A flag to prevent multiple concurrent permission requests
 	private var isRequestingPermission = false
 
@@ -65,36 +74,6 @@ import OSLog
 		}
 		// Set flag to indicate a request is in progress
 		isRequestingPermission = true
-
-		return await withCheckedContinuation { continuation in
-			// Store the continuation.
-			self.permissionContinuation = continuation
-
-			// Request authorization. The response will come via `locationManagerDidChangeAuthorization`.
-			manager.requestAlwaysAuthorization()
-
-			// Add a timeout to ensure the continuation is always resumed.
-			// If the delegate method doesn't fire within a reasonable time (e.g., 10 seconds),
-			// we'll resume the continuation with .notDetermined to prevent a leak.
-			Task { @MainActor in // Ensure this task runs on the MainActor
-				do {
-					try await Task.sleep(for: .seconds(5)) // Wait for 5 seconds
-					if let currentContinuation = self.permissionContinuation {
-						// If the continuation hasn't been nilled out yet, it means
-						// locationManagerDidChangeAuthorization hasn't been called.
-						Logger.services.warning("📍 [App] Location permission request timed out. Resuming continuation with .notDetermined.")
-						currentContinuation.resume(returning: .denied)
-						self.permissionContinuation = nil // Clear the reference
-					}
-				} catch is CancellationError {
-					// This task was cancelled, likely because the main continuation was already resumed
-					// by locationManagerDidChangeAuthorization. This is expected and safe.
-					Logger.services.debug("📍 [App] Permission timeout task cancelled.")
-				} catch {
-					Logger.services.error("💥 [App] Error in permission timeout task: \(error.localizedDescription, privacy: .public)")
-				}
-			}
-		}
 		// This defer block ensures `isRequestingPermission` is reset and `permissionContinuation` is nilled out
 		// regardless of how the `withCheckedContinuation` block exits (success, error, or cancellation).
 		// It acts as a final cleanup mechanism.
@@ -103,6 +82,46 @@ import OSLog
 			// This nil assignment is somewhat redundant with the one in locationManagerDidChangeAuthorization
 			// and the timeout Task, but it provides an extra layer of safety.
 			self.permissionContinuation = nil
+			self.permissionTimeoutTask?.cancel()
+			self.permissionTimeoutTask = nil
+		}
+
+		return await withCheckedContinuation { continuation in
+			// Store the continuation.
+			self.permissionContinuation = continuation
+			self.permissionRequestID += 1
+			let requestID = self.permissionRequestID
+
+			// Request authorization. The response will come via `locationManagerDidChangeAuthorization`.
+			#if os(visionOS)
+			manager.requestWhenInUseAuthorization()
+			#else
+			manager.requestAlwaysAuthorization()
+			#endif
+
+			// Add a timeout to ensure the continuation is always resumed.
+			// If the delegate method doesn't fire within a reasonable time (e.g., 10 seconds),
+			// we'll resume the continuation with .notDetermined to prevent a leak.
+			self.permissionTimeoutTask = Task { @MainActor in // Ensure this task runs on the MainActor
+				do {
+					try await Task.sleep(for: .seconds(5)) // Wait for 5 seconds
+					// Bail out if this timeout belongs to a request that already completed;
+					// the stored continuation may belong to a newer request.
+					guard requestID == self.permissionRequestID,
+						  let currentContinuation = self.permissionContinuation else { return }
+					// If the continuation hasn't been nilled out yet, it means
+					// locationManagerDidChangeAuthorization hasn't been called.
+					Logger.services.warning("📍 [App] Location permission request timed out. Resuming continuation with .notDetermined.")
+					currentContinuation.resume(returning: .denied)
+					self.permissionContinuation = nil // Clear the reference
+				} catch is CancellationError {
+					// This task was cancelled, likely because the main continuation was already resumed
+					// by locationManagerDidChangeAuthorization. This is expected and safe.
+					Logger.services.debug("📍 [App] Permission timeout task cancelled.")
+				} catch {
+					Logger.services.error("💥 [App] Error in permission timeout task: \(error.localizedDescription, privacy: .public)")
+				}
+			}
 		}
 	}
 
@@ -121,95 +140,84 @@ import OSLog
 		// This prevents attempting to resume the same continuation multiple times,
 		// which would lead to a runtime crash.
 		self.permissionContinuation = nil
-		self.isRequestingPermission = false // Reset the flag as the request has completed
+		// Cancel the timeout task so it cannot resume a later request's continuation.
+		self.permissionTimeoutTask?.cancel()
+		self.permissionTimeoutTask = nil
+		// `isRequestingPermission` is left to the request's own defer. Resuming queues the
+		// request's continuation rather than running it, so clearing the flag here would let
+		// a call made before it runs start a second request, whose continuation that defer
+		// would then throw away.
 	}
 
 	override init() {
 		super.init()
 		self.manager.delegate = self
+		#if !os(visionOS)
 		// Allow background location updates for continuous tracking.
 		self.manager.allowsBackgroundLocationUpdates = true
+		#endif
 		// Set desired accuracy for location updates.
 		// Use HundredMeters by default to save battery; escalate to Best during route recording.
 		self.manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
 		// Only deliver updates when the device has moved at least 10 meters.
 		self.manager.distanceFilter = 10
+		#if !os(visionOS)
 		if CLLocationManager.headingAvailable() {
 				self.manager.headingFilter = 1 // Update heading when it changes by 1 degree
 				self.manager.headingOrientation = .portrait // Adjust based on device orientation
 			}
+		#endif
 	}
 
 	func startLocationUpdates() {
 		let status = self.manager.authorizationStatus
 		// Guard against starting updates without proper authorization.
-		guard status == .authorizedAlways || status == .authorizedWhenInUse else {
+		guard status.allowsLocationUse else {
 			Logger.services.warning("📍 [App] Cannot start location updates: insufficient authorization status: \(status.rawValue)")
 			return
 		}
+		guard !locationDeliveryStarted else { return }
 		Logger.services.info("📍 [App] Starting location updates")
-		// Using a Task for asynchronous operations. The @MainActor isolation of the class
-		// ensures that all state changes within this Task (accessing @Published properties)
-		// will be performed on the main actor.
-		Task { @MainActor in
-			do {
-				self.updatesStarted = true
-				// `liveUpdates()` provides a stream of location updates.
-				let updates = CLLocationUpdate.liveUpdates()
-				for try await update in updates {
-					// Check for task cancellation to allow graceful stopping.
-					try Task.checkCancellation()
-					// If `updatesStarted` is set to false (e.g., by `stopLocationUpdates`),
-					// break out of the loop to stop processing updates.
-					if !self.updatesStarted {
-						Logger.services.info("🛑 [App] Location updates loop stopped due to updatesStarted being false.")
-						break
-					}
-					if let loc = update.location {
-						self.isStationary = update.isStationary
-						let locationAdded = addLocation(loc, smartPostion: enableSmartPosition)
-						if !isRecording && locationAdded {
-							self.count = 1
-						} else if locationAdded && isRecording {
-							self.count += 1
-						}
-					}
-				}
-			} catch is CancellationError {
-				// Handle explicit task cancellation gracefully.
-				Logger.services.info("📍 [App] Location updates task was cancelled.")
-			} catch {
-				// Catch any other errors during location updates.
-				Logger.services.error("💥 [App] Could not start location updates: \(error.localizedDescription, privacy: .public)")
-			}
-			// The Task completes implicitly here.
-		}
+		updatesStarted = true
+		beginLocationDelivery()
 	}
-	
+
+	func beginLocationDelivery() {
+		locationDeliveryStarted = true
+		manager.startUpdatingLocation()
+	}
+
 	// New method to start heading updates
 	func startHeadingUpdates() {
+		#if os(visionOS)
+		Logger.services.warning("📍 [App] Heading updates are not available on visionOS.")
+		#else
 		guard CLLocationManager.headingAvailable() else {
 			Logger.services.warning("📍 [App] Heading updates not available on this device.")
 			return
 		}
-		
-		guard manager.authorizationStatus == .authorizedAlways || manager.authorizationStatus == .authorizedWhenInUse else {
+
+		guard manager.authorizationStatus.allowsLocationUse else {
 			Logger.services.warning("📍 [App] Cannot start heading updates: insufficient authorization status.")
 			return
 		}
-		
+
 		Logger.services.info("📍 [App] Starting heading updates")
 		manager.startUpdatingHeading()
 		headingUpdatesStarted = true
+		#endif
 	}
 
 	// New method to stop heading updates
 	func stopHeadingUpdates() {
+		#if !os(visionOS)
 		Logger.services.info("🛑 [App] Stopping heading updates")
 		manager.stopUpdatingHeading()
+		#endif
 		headingUpdatesStarted = false
 	}
 
+	#if !os(visionOS)
 	// Implement the CLLocationManagerDelegate method for heading updates
 	func locationManager(_ manager: CLLocationManager, didUpdateHeading newHeading: CLHeading) {
 		// Update heading on the main thread
@@ -217,12 +225,33 @@ import OSLog
 			self.heading = newHeading.trueHeading >= 0 ? newHeading.trueHeading : newHeading.magneticHeading
 		}
 	}
-	
+	#endif
+
+	func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+		Task { @MainActor in
+			guard self.updatesStarted else { return }
+			for location in locations {
+				self.recordLocation(location, isStationary: false)
+			}
+		}
+	}
+
 	/// Stops receiving live location updates.
 	func stopLocationUpdates() {
 		Logger.services.info("🛑 [App] Stopping location updates")
-		// Setting `updatesStarted` to false will cause the `liveUpdates()` loop to break.
 		self.updatesStarted = false
+		self.locationDeliveryStarted = false
+		self.manager.stopUpdatingLocation()
+	}
+
+	private func recordLocation(_ location: CLLocation, isStationary: Bool) {
+		self.isStationary = isStationary
+		let locationAdded = addLocation(location, smartPostion: enableSmartPosition)
+		if !isRecording && locationAdded {
+			self.count = 1
+		} else if locationAdded && isRecording {
+			self.count += 1
+		}
 	}
 
 	/// Escalates to best accuracy during route recording; reverts to battery-friendly defaults otherwise.
@@ -323,5 +352,16 @@ import OSLog
 			}
 		}
 		return sats
+	}
+}
+
+extension CLAuthorizationStatus {
+	/// Whether the app may read the location at all. visionOS has no "Always" authorization.
+	var allowsLocationUse: Bool {
+		#if os(visionOS)
+		self == .authorizedWhenInUse
+		#else
+		self == .authorizedWhenInUse || self == .authorizedAlways
+		#endif
 	}
 }

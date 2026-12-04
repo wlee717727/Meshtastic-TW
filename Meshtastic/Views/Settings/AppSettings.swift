@@ -51,14 +51,12 @@ struct AppSettings: View {
 					Toggle(isOn: $enableAdministration) {
 						Label("Administration", systemImage: "gearshape.2")
 					}
-					.tint(.accentColor)
 					Text("PKI based node administration, requires firmware version 2.5+")
 						.foregroundStyle(.secondary)
 						.font(.caption)
 					Toggle(isOn: $usageDataAndCrashReporting) {
 						Label("Usage and Crash Data", systemImage: "pencil.and.list.clipboard")
 					}
-					.tint(.accentColor)
 					Text("Provide anonymous usage statistics and crash reports.")
 						.foregroundStyle(.secondary)
 						.font(.caption)
@@ -66,7 +64,6 @@ struct AppSettings: View {
 						Toggle(isOn: autoconnectBinding) {
 							Label("Automatically Connect", systemImage: "app.connected.to.app.below.fill")
 						}
-						.tint(.accentColor)
 					}
 #if targetEnvironment(macCatalyst)
 					// App Icon Picker is disabled on macOS Catalyst
@@ -76,8 +73,9 @@ struct AppSettings: View {
 					} label: {
 						Label("App Icon", systemImage: "app")
 					}
-					.sheet(isPresented: $isPresentingAppIconSheet) {
+					.hostedSheet(isPresented: $isPresentingAppIconSheet) {
 						AppIconPicker(isPresenting: self.$isPresentingAppIconSheet)
+							.trackScreen(.appIconPicker)
 							.presentationDetents([.medium])
 					}
 #endif
@@ -133,7 +131,6 @@ struct AppSettings: View {
 						Toggle(isOn: $environmentEnableWeatherKit) {
 							Label("Weather Conditions", systemImage: "cloud.sun")
 						}
-						.tint(.accentColor)
 					}
 				}
 				Section(header: Text("App Data")) {
@@ -165,7 +162,6 @@ struct AppSettings: View {
 						purgeStaleNodeDays = newValue ? purgeStaleNodeDays : 0
 						Logger.services.info("ℹ️ Purge Stale Nodes changed to \(purgeStaleNodeDays)")
 					}
-					.tint(.accentColor)
 
 					.listRowSeparator(purgeStaleNodes ? .hidden : .visible)
 					if purgeStaleNodes {
@@ -177,6 +173,8 @@ struct AppSettings: View {
 							} maximumValueLabel: {
 								Text("180")
 							}
+							.accessibilityLabel(String(localized: "Days before purging stale nodes", comment: "VoiceOver label for the purge stale nodes days slider"))
+							.accessibilityValue(String(localized: "\(Int(purgeStaleNodeDays)) days", comment: "VoiceOver value announcing the number of days before purging stale nodes"))
 						}
 						Text("Favorited and ignored nodes are always retained. Other nodes are cleared from the app database on the schedule set by the user. (Nodes with PKC keys are always retained for at least 7 days.) This feature only purges nodes from the app that are not stored in the device node database.")
 							.foregroundStyle(.secondary)
@@ -188,7 +186,7 @@ struct AppSettings: View {
 						Label("Clear App Data", systemImage: "trash")
 							.foregroundColor(.red)
 					}
-					.confirmationDialog(
+					.hostedConfirmation(
 						"Are you sure?",
 						isPresented: $isPresentingCoreDataResetConfirm,
 						titleVisibility: .visible
@@ -203,7 +201,7 @@ struct AppSettings: View {
 								
 								/// Delete any node database backups too.
 								for entry in NodeBackupManager.shared.listBackups() {
-									_ = NodeBackupManager.shared.deleteBackup(forNode: entry.nodeNum)
+									_ = NodeBackupManager.shared.deleteBackup(forKey: entry.key)
 								}
 								await MeshPackets.shared.flushDebouncedSaves()
 								await MeshPackets.shared.clearDatabase(includeRoutes: true)
@@ -211,8 +209,12 @@ struct AppSettings: View {
 								clearNotifications()
 								// Repopulate device catalog immediately — no reconnect happens after a full reset.
 								try? await MeshtasticAPI.shared.refreshBundledDevicesData()
-								Task.detached(priority: .utility) {
-									try? await MeshtasticAPI.shared.refreshDevicesAPIData()
+								// Images and msh.to links are network-backed, so they run in their own task
+								// rather than blocking the reset from completing. `Task` rather than
+								// `Task.detached` per the repo concurrency guideline; the pass handles its
+								// own cancellation.
+								Task(priority: .utility) {
+									await MeshtasticAPI.shared.refreshDevicesPreferringAPI()
 								}
 							}
 						}
@@ -228,7 +230,6 @@ struct AppSettings: View {
 					Toggle(isOn: $participateInDistributedTranslations) {
 						Label("Participate in Distributed Translations", systemImage: "globe")
 					}
-					.tint(.accentColor)
 					Text("Upload on-device translated documentation to help improve translations for the community. Translated docs are shared anonymously so other users get instant translations without needing on-device models.")
 						.foregroundStyle(.secondary)
 						.font(idiom == .phone ? .caption : .callout)
@@ -303,7 +304,7 @@ private struct BuildTestNodeSnapshot {
 	init(node: NodeInfoEntity) {
 		let role = DeviceRoles(rawValue: Int(node.user?.role ?? 0))
 		shortName = node.user?.shortName ?? "?"
-		longName = node.user?.longName?.addingVariationSelectors ?? "Unknown".localized
+		longName = node.user?.localLongName?.addingVariationSelectors ?? "Unknown".localized
 		isFavorite = node.favorite
 		isOnline = node.isOnline
 		lastHeardText = node.lastHeard?.formatted(date: .numeric, time: .shortened) ?? "Unknown Age".localized
@@ -316,18 +317,15 @@ private struct BuildTestNodeSnapshot {
 		hopsAway = Int(node.hopsAway)
 		snr = node.snr
 
-		if node.user?.pkiEncrypted ?? false {
-			if node.user?.keyMatch ?? false {
-				keyStatusImage = "lock.fill"
-				keyStatusColor = .green
-			} else {
-				keyStatusImage = "key.slash"
-				keyStatusColor = .red
-			}
-		} else {
-			keyStatusImage = "lock.open.fill"
-			keyStatusColor = .yellow
-		}
+		let indicator = NodeSecurityIndicator.status(
+			firmwareVersion: node.metadata?.firmwareVersion,
+			pkiEncrypted: node.user?.pkiEncrypted ?? false,
+			keyMatch: node.user?.keyMatch ?? false,
+			signed: node.hasXeddsaSigned,
+			verified: node.isKeyManuallyVerified
+		)
+		keyStatusImage = indicator.glyph.image
+		keyStatusColor = indicator.glyph.color
 	}
 }
 
@@ -363,11 +361,11 @@ private struct BuildTestNodeStandardRow: View {
 								imageColor: node.isOnline ? .green : .orange,
 								text: node.lastHeardText)
 					IconAndText(systemName: node.roleSystemName,
-								text: "Role: \(node.roleName)")
+								text: String(localized: "Role: \(node.roleName)"))
 					if node.isUnmonitored {
 						IconAndText(systemName: "iphone.slash",
 									renderingMode: .multicolor,
-									text: "Unmonitored")
+									text: "Unmonitored".localized)
 					}
 					if node.isStoreForwardRouter {
 						IconAndText(systemName: "envelope.arrow.triangle.branch",
@@ -376,7 +374,7 @@ private struct BuildTestNodeStandardRow: View {
 					}
 					HStack {
 						if node.channel > 0 {
-							IconAndText(systemName: "\(node.channel).circle.fill", text: "Channel")
+							IconAndText(systemName: "\(node.channel).circle.fill", text: "Channel".localized)
 						}
 						if node.viaMqtt {
 							IconAndText(systemName: "dot.radiowaves.up.forward",
@@ -386,7 +384,7 @@ private struct BuildTestNodeStandardRow: View {
 					}
 					if node.hopsAway > 0 {
 						HStack {
-							IconAndText(systemName: "hare", text: "Hops Away:")
+							IconAndText(systemName: "hare", text: "Hops Away:".localized)
 							Image(systemName: "\(node.hopsAway).square")
 								.font(.title2)
 						}

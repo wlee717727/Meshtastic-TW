@@ -9,7 +9,6 @@ import Foundation
 import NordicDFU
 import CoreBluetooth
 import OSLog
-import UIKit
 
 // A simple enum to track the UI state
 enum DFUUpdateState: Equatable {
@@ -18,6 +17,40 @@ enum DFUUpdateState: Equatable {
     case uploading
     case success
     case error(String)
+
+	var isError: Bool {
+		if case .error = self { return true }
+		return false
+	}
+}
+
+/// Whether a dropped BLE DFU starts over. From Meshtastic nRF52 Bootloader 2.6.0 the bootloader
+/// drops an unfinished transfer on disconnect and accepts a fresh START on the next connection.
+/// An older one answers that START with invalid state, and NordicDFU resets it and reconnects on
+/// its own; the restart limit bounds whatever is left.
+enum DFURestartPolicy {
+	static let maxRestarts = 3
+	static let delay: Duration = .seconds(2)
+
+	/// `finishing` covers a user stop and the disconnect after activation, when the device is
+	/// booting its new firmware and a fresh session would reach it.
+	static func shouldRestart(linkLost: Bool, bootloaderTargetKnown: Bool, finishing: Bool, restartsSoFar: Int) -> Bool {
+		linkLost && bootloaderTargetKnown && !finishing && restartsSoFar < maxRestarts
+	}
+}
+
+/// The default selector, remembering which peripheral it picked so a restart can go straight
+/// back to the bootloader, which may advertise at a different address from the application.
+private final class BootloaderPeripheralSelector: DFUPeripheralSelector {
+	private(set) var selectedIdentifier: UUID?
+
+	override func select(_ peripheral: CBPeripheral, advertisementData: [String: AnyObject], RSSI: NSNumber, hint name: String? = nil) -> Bool {
+		let selected = super.select(peripheral, advertisementData: advertisementData, RSSI: RSSI, hint: name)
+		if selected {
+			selectedIdentifier = peripheral.identifier
+		}
+		return selected
+	}
 }
 
 class DFUViewModel: NSObject, ObservableObject {
@@ -25,59 +58,151 @@ class DFUViewModel: NSObject, ObservableObject {
     @Published var progress: Double = 0.0
     @Published var state: DFUUpdateState = .idle
     @Published var statusMessage: String = "Ready"
-	@Published var rotatingMessage: String = ""
-	
-	var lastRotatingMessageUpdate = Date.distantPast
-	var rotatingMessageIndex = -1
-	let rotatingMessages = [
-		"Keep your device close to your phone during the update.",
-		"Meshtastic uses LoRa to communicate without internet or cell service.",
-		"nRF52 devices are more power efficient than ESP32, ideal for solar deployments.",
-		"Meshtastic is 100% GPL V3 open source and community driven.",
-		"Do not close the app while the firmware update is in progress.",
-		"All messages on the mesh are encrypted by default.",
-		"Each device supports one connected phone at a time via Bluetooth.",
-		"Visit meshtastic.org/docs for guides, tips, and hardware info."
-	]
+	/// What kind of error ended the last attempt, for the update report.
+	private(set) var lastErrorClass: String?
+	/// Set when the library confirms an abort. Handing the radio back to the app before
+	/// this lands restarts discovery while NordicDFU still owns the peripheral.
+	@Published private(set) var didAbort = false
+	/// True after the transfer, while the radio restarts into the new firmware.
+	@Published private(set) var isRestarting = false
+	/// True when the last failure came before any firmware went across: the radio never
+	/// reached, or never stayed in, its bootloader's update mode.
+	@Published private(set) var failedBeforeTransfer = false
 	
     // MARK: - DFU Controller
     private var dfuController: DFUServiceController?
-    
+	private var selector = BootloaderPeripheralSelector()
+	private var zipFileUrl: URL?
+	private var targetIdentifier: UUID?
+	/// Set when the upload begins. START has erased the application by then, so the peripheral
+	/// last connected to is the bootloader.
+	private var transferStarted = false
+	/// The same, for this attempt only: Try Again starts a new attempt but keeps
+	/// `transferStarted`, which picks the radio to retry against.
+	private var attemptReachedTransfer = false
+	/// The bootloader every restart goes back to, kept once known since a restart's own session
+	/// never reports `.uploading` if it fails to connect.
+	private var restartTarget: UUID?
+	private var stopRequested = false
+	private var activating = false
+	private var restarts = 0
+	private var restartTask: Task<Void, Never>?
+
     // MARK: - Start DFU
     /// Call this function from your SwiftUI View
     /// - Parameters:
     ///   - peripheral: The CoreBluetooth device you are connected to
     ///   - zipFileUrl: The local URL of the Firmware Zip file
     func startDFU(peripheral: CBPeripheral, zipFileUrl: URL) {
-        
-        guard let firmware = try? DFUFirmware(urlToZipFile: zipFileUrl) else {
-            self.state = .error("Invalid Zip File")
-            return
-        }
-        
-        // Setup the initiator
-        let initiator = DFUServiceInitiator(queue: .main, delegateQueue: .main)
-	
+		self.zipFileUrl = zipFileUrl
+		self.targetIdentifier = peripheral.identifier
+		self.selector = BootloaderPeripheralSelector()
+		self.transferStarted = false
+		self.attemptReachedTransfer = false
+		self.restartTarget = nil
+		self.stopRequested = false
+		self.activating = false
+		self.restarts = 0
+        self.didAbort = false
+		self.isRestarting = false
+		self.failedBeforeTransfer = false
+        self.state = .uploading
+		Logger.services.info("NRF DFU: starting on \(peripheral.identifier.uuidString, privacy: .public)")
+		run(targetIdentifier: peripheral.identifier)
+    }
+
+	/// True once an update has been started, so Try Again can go back to the same radio.
+	var canRetry: Bool { targetIdentifier != nil && zipFileUrl != nil }
+
+	/// Starts over after a failure. A radio that failed mid-update is usually still waiting in
+	/// its bootloader with no app connection, so go back to the bootloader when one was reached.
+	func retry() {
+		guard let target = bootloaderIdentifier ?? targetIdentifier else { return }
+		stopRequested = false
+		activating = false
+		restarts = 0
+		didAbort = false
+		isRestarting = false
+		failedBeforeTransfer = false
+		attemptReachedTransfer = false
+		progress = 0
+		state = .starting
+		statusMessage = "Reconnecting..."
+		Logger.services.info("NRF DFU: retrying on \(target.uuidString, privacy: .public)")
+		run(targetIdentifier: target)
+	}
+
+	private func run(targetIdentifier: UUID) {
+		guard let zipFileUrl, let firmware = try? DFUFirmware(urlToZipFile: zipFileUrl) else {
+			Logger.services.error("NRF DFU: could not read the firmware zip")
+			self.lastErrorClass = "InvalidZip"
+			self.state = .error("Invalid Zip File")
+			return
+		}
+
+		let initiator = DFUServiceInitiator(queue: .main, delegateQueue: .main)
 		initiator.forceScanningForNewAddressInLegacyDfu = true
 		initiator.dataObjectPreparationDelay = 0.4
 		initiator.enableUnsafeExperimentalButtonlessServiceInSecureDfu = true
 		initiator.forceDfu = false
 		initiator.disableResume = true
 		initiator.packetReceiptNotificationParameter = 8
-		
-		// Set self as delegate
-        initiator.delegate = self
-        initiator.progressDelegate = self
-        initiator.logger = self // Optional: For debugging
-        
-        // Start the process
-        self.state = .uploading
+		initiator.peripheralSelector = selector
+		initiator.delegate = self
+		initiator.progressDelegate = self
+		initiator.logger = self
+
 		self.dfuController = initiator.with(firmware: firmware)
-			.start(target: peripheral)
-    }
-    
+			.start(targetWithIdentifier: targetIdentifier)
+	}
+
+	/// The peripheral to start over against: the bootloader the library scanned for after the
+	/// buttonless jump, or the original target when the bootloader kept its address.
+	private var bootloaderIdentifier: UUID? {
+		restartTarget ?? selector.selectedIdentifier ?? (transferStarted ? targetIdentifier : nil)
+	}
+
+	/// Starts the update over from START after the link dropped. Runs at once rather than
+	/// waiting on the user: a drop before START leaves a valid application, which the bootloader
+	/// boots after 6 minutes without activity. After START it waits in DFU with no application.
+	private func restart(after error: DFUError, message: String) -> Bool {
+		let linkLost = error == .deviceDisconnected || error == .failedToConnect
+		let bootloaderIdentifier = self.bootloaderIdentifier
+		guard DFURestartPolicy.shouldRestart(
+				linkLost: linkLost,
+				bootloaderTargetKnown: bootloaderIdentifier != nil,
+				finishing: stopRequested || activating,
+				restartsSoFar: restarts
+			  ),
+			  let bootloaderIdentifier else {
+			return false
+		}
+		restarts += 1
+		Logger.services.warning("NRF DFU: link lost (\(message, privacy: .public)), starting over, attempt \(self.restarts) of \(DFURestartPolicy.maxRestarts)")
+		restartTarget = bootloaderIdentifier
+		progress = 0
+		isRestarting = false
+		state = .starting
+		statusMessage = "Reconnecting..."
+		restartTask = Task { @MainActor [weak self] in
+			try? await Task.sleep(for: DFURestartPolicy.delay)
+			guard let self, !Task.isCancelled else { return }
+			self.restartTask = nil
+			self.run(targetIdentifier: bootloaderIdentifier)
+		}
+		return true
+	}
+
     // Abort function
     func abort() {
+		stopRequested = true
+		if let restartTask {
+			// Between attempts there is no library session to abort.
+			restartTask.cancel()
+			self.restartTask = nil
+			dfuStateDidChange(to: .aborted)
+			return
+		}
         _ = dfuController?.abort()
     }
 }
@@ -89,23 +214,25 @@ extension DFUViewModel: DFUServiceDelegate {
 		// delegateQueue is .main, so we're already on the main thread
 		switch state {
 		case .starting:
-			UIApplication.shared.isIdleTimerDisabled = true
-			self.rotatingMessage = "This can take a while. Please be patient."
 			self.state = .starting
+			self.statusMessage = state.description
 		case .completed:
-			UIApplication.shared.isIdleTimerDisabled = false
+			self.isRestarting = false
 			self.state = .success
 			self.statusMessage = "Update Complete"
-			self.rotatingMessage = "Firmware Update Successful!"
 			self.progress = 1.0
 		case .disconnecting:
-			UIApplication.shared.isIdleTimerDisabled = false
+			self.activating = true
+			self.isRestarting = true
 			self.statusMessage = "Disconnecting..."
 		case .aborted:
-			UIApplication.shared.isIdleTimerDisabled = false
+			self.isRestarting = false
 			self.state = .error("Aborted")
 			self.statusMessage = "Update Aborted"
+			self.didAbort = true
 		case .uploading:
+			self.transferStarted = true
+			self.attemptReachedTransfer = true
 			self.state = .uploading
 			self.statusMessage = "Uploading..."
 		default:
@@ -115,6 +242,16 @@ extension DFUViewModel: DFUServiceDelegate {
     }
     
     func dfuError(_ error: DFUError, didOccurWithMessage message: String) {
+		if restart(after: error, message: message) {
+			return
+		}
+		if stopRequested {
+			// A stop during a connect attempt ends as a connect failure, not `.aborted`.
+			dfuStateDidChange(to: .aborted)
+			return
+		}
+		self.failedBeforeTransfer = !attemptReachedTransfer
+		self.lastErrorClass = "DFUError.\(String(describing: error))"
 		self.state = .error(message)
 		self.statusMessage = "Error: \(message)"
     }
@@ -126,12 +263,6 @@ extension DFUViewModel: DFUProgressDelegate {
 		// Convert 0-100 Int to 0.0-1.0 Double for SwiftUI ProgressView
 		self.progress = Double(progress) / 100.0
 		
-		if self.lastRotatingMessageUpdate.timeIntervalSinceNow < -10 {
-			// Last message was 10 seconds ago. This ensures messages don't rotate too fast
-			self.lastRotatingMessageUpdate = Date()
-			self.rotatingMessageIndex = (self.rotatingMessageIndex + 1) % self.rotatingMessages.count
-			self.rotatingMessage = self.rotatingMessages[self.rotatingMessageIndex]
-		}
 		Logger.services.info("NRF DFU Progress: \(progress)%")
 	}
 }

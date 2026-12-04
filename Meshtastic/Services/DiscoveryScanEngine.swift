@@ -40,6 +40,90 @@ enum DiscoveryScanState: Equatable, CustomStringConvertible {
 	}
 }
 
+// MARK: - Scan Target
+
+/// A single dwell target for the scan. Manual selections and public-channel beacons leave
+/// `channelName` nil and run on the scan's default public channel; a custom-channel beacon carries
+/// the advertised channel (name + PSK) so the scan tunes the radio to that mesh's frequency and can
+/// decode it. An optional region override lets a beacon steer the scan to the region it runs in,
+/// and an optional frequency slot carries a slot the beacon pinned.
+struct ScanTarget: Equatable {
+	let preset: ModemPresets
+	let regionRaw: Int?
+	let channelName: String?
+	let channelPSK: Data?
+	/// The 1-based slot a beacon pinned for its mesh; nil lets the firmware derive it.
+	let frequencySlot: Int?
+
+	init(
+		preset: ModemPresets,
+		regionRaw: Int? = nil,
+		channelName: String? = nil,
+		channelPSK: Data? = nil,
+		frequencySlot: Int? = nil
+	) {
+		self.preset = preset
+		self.regionRaw = regionRaw
+		self.channelName = channelName
+		self.channelPSK = channelPSK
+		self.frequencySlot = frequencySlot
+	}
+
+	/// The dwell target for a mesh a beacon advertised. An absent preset means the region's
+	/// default. Returns nil when the beacon pinned a slot the region and preset don't have,
+	/// since tuning there would put the radio off-band.
+	/// - Parameter channel: the offered custom channel, or nil for the public channel.
+	/// - Parameter radioRegion: the radio's region, used when the beacon didn't advertise one.
+	static func beacon(
+		offeredPreset: ModemPresets?,
+		offerRegion: Int,
+		channel: (name: String, psk: Data)?,
+		frequencySlot: Int?,
+		radioRegion: Int,
+		regionPresets: [Config.LoRaConfig.RegionCode: RegionPresetInfo] = [:]
+	) -> ScanTarget? {
+		let region = LoRaChannelCalculator.beaconRegion(offerRegion: offerRegion, radioRegion: radioRegion)
+		let preset = LoRaChannelCalculator.beaconPreset(
+			offered: offeredPreset,
+			regionInfo: LoRaChannelCalculator.regionInfo(regionCode: region, in: regionPresets)
+		)
+		if let frequencySlot, region != 0,
+		   !LoRaChannelCalculator.isValidBeaconSlot(frequencySlot, regionCode: region, preset: preset) {
+			return nil
+		}
+		let channel = channel?.name.isEmpty == false ? channel : nil
+		// A slot checked against the radio's region keeps that region, so an earlier target that
+		// moves the radio to another region can't carry this slot there unchecked.
+		let regionRaw: Int? = if offerRegion > 0 {
+			offerRegion
+		} else if frequencySlot != nil, region != 0 {
+			region
+		} else {
+			nil
+		}
+		return ScanTarget(
+			preset: preset,
+			regionRaw: regionRaw,
+			channelName: channel?.name,
+			channelPSK: channel?.psk,
+			frequencySlot: frequencySlot
+		)
+	}
+
+	/// True when the target names a specific (non-public) channel the scan must tune to.
+	var isCustomChannel: Bool { (channelName?.isEmpty == false) }
+
+	/// The name shown in results and used to key discovered nodes. Custom-channel targets append the
+	/// channel, and pinned-slot targets the slot, so two targets on the same preset don't collide.
+	/// It is saved with the results, so targets without a channel or slot keep the plain preset name.
+	var label: String {
+		var label = preset.name
+		if let name = channelName, !name.isEmpty { label += " · \(name)" }
+		if let frequencySlot { label += " · slot \(frequencySlot)" }
+		return label
+	}
+}
+
 // MARK: - DiscoveryScanEngine
 
 @MainActor @Observable
@@ -49,8 +133,19 @@ final class DiscoveryScanEngine {
 
 	var currentState: DiscoveryScanState = .idle
 	var activePreset: ModemPresets?
+	/// The full target currently dwelling (preset + optional region + custom channel). `activePreset`
+	/// mirrors `activeTarget?.preset` for display; `activeTargetLabel` keys results/nodes.
+	var activeTarget: ScanTarget?
+	private var activeTargetLabel: String = ""
+	/// True while the scan has the radio tuned to a beacon's custom channel, so the next
+	/// public/manual target knows to switch back to the default public channel first.
+	private var scanChannelIsCustom = false
 	var dwellTimeRemaining: TimeInterval = 0
 	var selectedPresets: [ModemPresets] = []
+	/// Custom-channel targets the user pre-selected in the scan setup (from beacons that advertised
+	/// a channel). Queued alongside `selectedPresets` when the scan starts, so a beacon's private
+	/// mesh can be included up front instead of only being auto-queued if its beacon is heard again.
+	var selectedBeaconTargets: [ScanTarget] = []
 	var dwellDuration: TimeInterval = 900 // 15 minutes default
 	var session: DiscoverySessionEntity?
 	var errorMessage: String?
@@ -66,7 +161,7 @@ final class DiscoveryScanEngine {
 	/// finishes. Channel changes don't reboot the radio, so this is applied before — and restored
 	/// after — the LoRa preset changes, while the connection is still up.
 	private var homePrimaryChannel: Channel?
-	private var presetQueue: [ModemPresets] = []
+	private var presetQueue: [ScanTarget] = []
 	private var currentPresetResult: DiscoveryPresetResultEntity?
 	private var dwellTask: Task<Void, Never>?
 	private var reconnectTimeoutTask: Task<Void, Never>?
@@ -136,11 +231,17 @@ final class DiscoveryScanEngine {
 			Logger.discovery.warning("📡 [Discovery] Cannot start scan — not idle (state: \(self.currentState))")
 			return
 		}
-		guard !selectedPresets.isEmpty else {
-			Logger.discovery.warning("📡 [Discovery] Cannot start scan — no presets selected")
+		guard !selectedPresets.isEmpty || !selectedBeaconTargets.isEmpty else {
+			Logger.discovery.warning("📡 [Discovery] Cannot start scan — no presets or beacon channels selected")
 			return
 		}
-		guard let accessoryManager, accessoryManager.isConnected else {
+		// A normal multi-preset scan drives the radio through each preset, so it requires a live
+		// connection. The seeded "Analyze Current Preset" pass (seedFromExistingData) is built
+		// entirely from local SwiftData and sends nothing to the radio, so it may run offline —
+		// e.g. reviewing your mesh with no radio connected. Only that seeded path is exempt from
+		// the connection requirement.
+		let isConnected = accessoryManager?.isConnected ?? false
+		guard seedFromExistingData || isConnected else {
 			Logger.discovery.warning("📡 [Discovery] Cannot start scan — radio not connected")
 			return
 		}
@@ -152,27 +253,33 @@ final class DiscoveryScanEngine {
 		// Clear any previous error
 		errorMessage = nil
 
-		// Record home preset from current LoRa config
 		let connectedNodeNum = Int64(UserDefaults.preferredPeripheralNum)
 		let connectedNode = getNodeInfo(id: connectedNodeNum, context: context)
-		if let loraConfig = connectedNode?.loRaConfig, !loraConfig.isDeleted {
-			homePreset = ModemPresets(rawValue: Int(loraConfig.modemPreset))
-			// Snapshot the complete config so restore puts back the frequency slot and all
-			// other LoRa settings exactly — not just the modem preset (#1952). Each scan preset
-			// is sent on the default frequency slot (see sendPresetChange); this snapshot is what
-			// returns the user to their real slot when the scan finishes.
-			homeLoRaConfig = loRaConfigProto(from: loraConfig, presetOverride: nil)
-		}
 
-		// If the primary channel isn't the default public channel, temporarily switch it (key + name)
-		// so the radio can decode the public mesh and derive its frequency during the scan. Channel
-		// changes don't reboot the radio, so this is sent now (while connected) ahead of any preset
-		// change, and restored before teardown.
-		await prepareDefaultPublicChannel(connectedNode: connectedNode)
+		// Connection-only setup: snapshot the home LoRa config and, if needed, temporarily switch
+		// the primary channel to the default public channel. Skipped entirely when running offline —
+		// the seeded pass never sends config, so there is nothing to snapshot, switch, or restore.
+		if isConnected {
+			// Record home preset from current LoRa config
+			if let loraConfig = connectedNode?.loRaConfig, !loraConfig.isDeleted {
+				homePreset = ModemPresets(rawValue: Int(loraConfig.modemPreset))
+				// Snapshot the complete config so restore puts back the frequency slot and all
+				// other LoRa settings exactly — not just the modem preset (#1952). Each scan preset
+				// is sent on the default frequency slot (see sendPresetChange); this snapshot is what
+				// returns the user to their real slot when the scan finishes.
+				homeLoRaConfig = loRaConfigProto(from: loraConfig, presetOverride: nil)
+			}
+
+			// If the primary channel isn't the default public channel, temporarily switch it (key + name)
+			// so the radio can decode the public mesh and derive its frequency during the scan. Channel
+			// changes don't reboot the radio, so this is sent now (while connected) ahead of any preset
+			// change, and restored before teardown.
+			await prepareDefaultPublicChannel(connectedNode: connectedNode)
+		}
 
 		// Create session
 		let newSession = DiscoverySessionEntity()
-		newSession.presetsScanned = selectedPresets.map(\.name).joined(separator: ",")
+		newSession.presetsScanned = (selectedPresets.map(\.name) + selectedBeaconTargets.map(\.label)).joined(separator: ",")
 		newSession.homePreset = homePreset?.name ?? ""
 		newSession.completionStatus = "inProgress"
 
@@ -185,17 +292,26 @@ final class DiscoveryScanEngine {
 		context.insert(newSession)
 		session = newSession
 
-		// Build preset queue
-		presetQueue = selectedPresets
+		// Build preset queue — manual selections run on the default public channel. Custom-channel
+		// targets the user pre-selected (from beacons) are queued next; further beacon targets are
+		// still appended dynamically as beacons arrive during dwells.
+		presetQueue = selectedPresets.map { ScanTarget(preset: $0) }
+		for target in selectedBeaconTargets where !presetQueue.contains(target) {
+			presetQueue.append(target)
+		}
 		deviceMetricsHistory = [:]
 
 		Logger.discovery.info("📡 [Discovery] Scan started with \(self.selectedPresets.count) presets, dwell: \(self.dwellDuration)s")
 
-		// Register engine with AccessoryManager for packet forwarding
-		accessoryManager.discoveryScanEngine = self
+		// Register engine with AccessoryManager for packet forwarding.
+		accessoryManager?.discoveryScanEngine = self
 
-		// Observe connection state changes
-		observeConnectionState()
+		// Observe connection state changes — only when connected. A seeded offline pass has no
+		// link to watch, and the reconnect/dwell-interruption machinery (which would otherwise
+		// see "disconnected" and pause the dwell) must not fire for it.
+		if isConnected {
+			observeConnectionState()
+		}
 
 		// Start first preset
 		await shiftToNextPreset()
@@ -214,13 +330,16 @@ final class DiscoveryScanEngine {
 			return
 		}
 
-		let nextPreset = presetQueue.removeFirst()
+		let target = presetQueue.removeFirst()
+		let nextPreset = target.preset
+		activeTarget = target
+		activeTargetLabel = target.label
 		activePreset = nextPreset
 		transitionTo(.shifting)
 
 		// Create preset result
 		let presetResult = DiscoveryPresetResultEntity()
-		presetResult.presetName = nextPreset.name
+		presetResult.presetName = target.label
 		presetResult.dwellDurationSeconds = Int(dwellDuration)
 		presetResult.session = session
 		session?.presetResults.append(presetResult)
@@ -239,16 +358,36 @@ final class DiscoveryScanEngine {
 			presetDwellStart = nil
 			seedTask?.cancel()
 			seedTask = Task { [weak self] in await self?.revealSeededNodesFromDatabase() }
+
+			// The seeded "Analyze Current Preset" pass never changes the radio's preset — it dwells
+			// on the preset the radio already uses (or, when offline, the last-known/default preset)
+			// and builds the report from local data plus any live packets. Skip the config change and
+			// all of its reconnect/reboot machinery, and begin dwelling immediately. This also lets
+			// the pass run with no radio connected — there is nothing to send.
+			Logger.discovery.info("📡 [Discovery] Seeded current-preset pass — dwelling on \(nextPreset.name) without a config change")
+			transitionTo(.dwell)
+			startDwellTimer()
+			return
 		}
 
-		Logger.discovery.info("📡 [Discovery] Shifting to preset: \(nextPreset.name)")
+		Logger.discovery.info("📡 [Discovery] Shifting to target: \(target.label)")
 
-		// Check if already on this preset (skip config change)
-		if accessoryManager != nil, let context = modelContext {
+		// Tune the primary channel for this target before the (rebooting) preset change: a
+		// custom-channel beacon target switches to its channel; a public/manual target switches
+		// back to the default public channel only if a previous custom target left us tuned away.
+		await applyChannel(for: target)
+
+		// Skip the config change only for a public target we're already sitting on: same preset,
+		// same region (when the target names one) and the slot this target needs. Custom-channel
+		// targets always re-send. The slot check catches a pinned-slot target and a radio left on a
+		// previous target's pinned slot (or the user's own custom slot).
+		if !target.isCustomChannel, accessoryManager != nil, let context = modelContext {
 			let connectedNodeNum = Int64(UserDefaults.preferredPeripheralNum)
 			let node = getNodeInfo(id: connectedNodeNum, context: context)
-			if let currentModemPreset = node?.loRaConfig?.modemPreset,
-			   ModemPresets(rawValue: Int(currentModemPreset)) == nextPreset {
+			if let loRaConfig = node?.loRaConfig,
+			   ModemPresets(rawValue: Int(loRaConfig.modemPreset)) == nextPreset,
+			   target.regionRaw == nil || target.regionRaw == Int(loRaConfig.regionCode),
+			   Int(loRaConfig.channelNum) == (target.frequencySlot ?? 0) {
 				Logger.discovery.info("📡 [Discovery] Already on preset \(nextPreset.name) — skipping config change")
 				transitionTo(.dwell)
 				startDwellTimer()
@@ -257,7 +396,7 @@ final class DiscoveryScanEngine {
 		}
 
 		// Send config change
-		await sendPresetChange(nextPreset)
+		await sendPresetChange(for: target)
 	}
 
 	// MARK: - LoRa Config Helper
@@ -289,6 +428,7 @@ final class DiscoveryScanEngine {
 		config.frequencyOffset = entity.frequencyOffset
 		config.overrideFrequency = entity.overrideFrequency
 		config.overrideDutyCycle = entity.overrideDutyCycle
+		config.paFanDisabled = entity.paFanDisabled
 		config.sx126XRxBoostedGain = entity.sx126xRxBoostedGain
 		config.ignoreMqtt = entity.ignoreMqtt
 		config.configOkToMqtt = entity.okToMqtt
@@ -297,7 +437,8 @@ final class DiscoveryScanEngine {
 
 	// MARK: - Send Preset Change
 
-	private func sendPresetChange(_ preset: ModemPresets) async {
+	private func sendPresetChange(for target: ScanTarget) async {
+		let preset = target.preset
 		guard let accessoryManager, let context = modelContext else { return }
 
 		let connectedNodeNum = Int64(UserDefaults.preferredPeripheralNum)
@@ -318,14 +459,25 @@ final class DiscoveryScanEngine {
 		// the primary channel. A user's custom frequency slot can't be translated across presets,
 		// so scanning on it would listen on the wrong frequency and find nothing. The user's real
 		// slot is snapshotted in `homeLoRaConfig` and restored verbatim when the scan finishes.
+		// A beacon target that pinned its slot uses that slot instead.
+		let scanSlot = UInt32(clamping: target.frequencySlot ?? 0)
 		let loraConfig: Config.LoRaConfig
 		if let existingConfig = connectedNode.loRaConfig, !existingConfig.isDeleted {
 			var scanConfig = loRaConfigProto(from: existingConfig, presetOverride: preset)
-			scanConfig.channelNum = 0
+			scanConfig.channelNum = scanSlot
+			// A beacon may advertise the region its mesh runs in; apply it so the derived frequency
+			// matches. Manual/public targets carry no override and keep the user's current region.
+			if let regionRaw = target.regionRaw, let region = RegionCodes(rawValue: regionRaw) {
+				scanConfig.region = region.protoEnumValue()
+			}
 			loraConfig = scanConfig
 		} else {
 			var minimal = Config.LoRaConfig()
 			minimal.modemPreset = preset.protoEnumValue()
+			minimal.channelNum = scanSlot
+			if let regionRaw = target.regionRaw, let region = RegionCodes(rawValue: regionRaw) {
+				minimal.region = region.protoEnumValue()
+			}
 			loraConfig = minimal
 			Logger.discovery.warning("📡 [Discovery] No existing LoRa config to copy — sending preset-only config")
 		}
@@ -548,14 +700,14 @@ final class DiscoveryScanEngine {
 			let nodeNum = Int64(neighbor.nodeID)
 			// Skip the scanning node itself
 			guard nodeNum != connectedNodeNum else { continue }
-			let existingNode = session?.discoveredNodes.first(where: { $0.nodeNum == nodeNum && $0.presetName == activePreset?.name ?? "" })
+			let existingNode = session?.discoveredNodes.first(where: { $0.nodeNum == nodeNum && $0.presetName == activeTargetLabel })
 
 			if existingNode == nil {
 				let discoveredNode = DiscoveredNodeEntity()
 				discoveredNode.nodeNum = nodeNum
 				discoveredNode.neighborType = "mesh"
 				discoveredNode.snr = neighbor.snr
-				discoveredNode.presetName = activePreset?.name ?? ""
+				discoveredNode.presetName = activeTargetLabel
 				discoveredNode.session = session
 				discoveredNode.presetResult = currentPresetResult
 				context.insert(discoveredNode)
@@ -575,6 +727,93 @@ final class DiscoveryScanEngine {
 		}
 	}
 
+	/// Store a MESH_BEACON_APP beacon heard during a dwell and auto-add the mesh it advertises to
+	/// the scan so this run also dwells on it. A public-channel beacon adds its modem preset (the
+	/// scan already listens on the default public channel); a custom-channel beacon adds a target
+	/// carrying the offered channel (name + PSK) so the scan tunes to that mesh's frequency and can
+	/// decode it — scanning the bare preset on the public channel would be the wrong frequency.
+	func handleBeacon(_ beacon: MeshBeacon, packet: MeshPacket) {
+		guard currentState == .dwell, let context = modelContext else { return }
+
+		let fromNodeNum = Int64(packet.from)
+		// Skip beacons from the scanning node itself.
+		let connectedNodeNum = Int64(UserDefaults.preferredPeripheralNum)
+		guard fromNodeNum != connectedNodeNum else { return }
+
+		let hasCustomChannel = beacon.hasOfferChannel && !beacon.offerChannel.name.isEmpty
+
+		let entity = DiscoveredBeaconEntity()
+		entity.nodeNum = fromNodeNum
+		entity.message = beacon.message
+		entity.offerRegion = beacon.offerRegion != .unset ? beacon.offerRegion.rawValue : 0
+		entity.offerPreset = beacon.hasOfferPreset ? beacon.offerPreset.rawValue : -1
+		entity.hasOfferChannel = hasCustomChannel
+		entity.offerChannelName = hasCustomChannel ? beacon.offerChannel.name : ""
+		entity.offerChannelPSK = hasCustomChannel ? beacon.offerChannel.psk : Data()
+		// Sent only by a mesh that sits on a slot its name would not derive. Zero is
+		// the same as absent, which the proto says explicitly.
+		entity.offerFrequencySlot = beacon.hasOfferFrequencySlot ? Int(beacon.offerFrequencySlot) : 0
+		entity.snr = packet.rxSnr
+		entity.rssi = Int(packet.rxRssi)
+		entity.timestamp = Date()
+		entity.heardOnPresetName = activeTargetLabel
+		entity.session = session
+		entity.presetResult = currentPresetResult
+
+		if let knownNode = getNodeInfo(id: fromNodeNum, context: context) {
+			entity.shortName = knownNode.user?.shortName ?? ""
+			entity.longName = knownNode.user?.longName ?? ""
+		}
+
+		context.insert(entity)
+		session?.beacons.append(entity)
+		currentPresetResult?.beacons.append(entity)
+
+		Logger.discovery.info("📡 [Discovery] Beacon from \(fromNodeNum, privacy: .private) — offerPreset \(entity.offerPreset), offerRegion \(entity.offerRegion), customChannel \(hasCustomChannel), pinnedSlot \(entity.offerFrequencySlot)")
+
+		autoQueueBeacon(beacon)
+	}
+
+	/// Append the mesh a beacon advertises to the scan queue when it isn't the active target,
+	/// already queued, or already dwelled this session. `shiftToNextPreset()` consumes the queue
+	/// with `removeFirst()`, so appending only extends future dwells and never disrupts the current
+	/// one. Custom-channel targets carry the offered channel so the dwell tunes to that mesh.
+	private func autoQueueBeacon(_ beacon: MeshBeacon) {
+		let offeredPreset: ModemPresets?
+		if beacon.hasOfferPreset {
+			guard let preset = ModemPresets(rawValue: beacon.offerPreset.rawValue) else { return }
+			offeredPreset = preset
+		} else {
+			offeredPreset = nil
+		}
+		let hasCustomChannel = beacon.hasOfferChannel && !beacon.offerChannel.name.isEmpty
+		let radioRegion = modelContext.flatMap {
+			getNodeInfo(id: Int64(UserDefaults.preferredPeripheralNum), context: $0)?.loRaConfig?.regionCode
+		}
+		guard let target = ScanTarget.beacon(
+			offeredPreset: offeredPreset,
+			offerRegion: beacon.offerRegion != .unset ? beacon.offerRegion.rawValue : 0,
+			channel: hasCustomChannel ? (beacon.offerChannel.name, beacon.offerChannel.psk) : nil,
+			frequencySlot: beacon.hasOfferFrequencySlot && beacon.offerFrequencySlot > 0 ? Int(beacon.offerFrequencySlot) : nil,
+			radioRegion: Int(radioRegion ?? 0),
+			regionPresets: accessoryManager?.loRaRegionPresets ?? [:]
+		) else {
+			Logger.discovery.info("📡 [Discovery] Beacon pinned slot \(beacon.offerFrequencySlot) that the region doesn't have; not queued")
+			return
+		}
+		let preset = target.preset
+
+		if activeTarget == target { return }
+		if presetQueue.contains(target) { return }
+		if session?.presetResults.contains(where: { $0.presetName == target.label }) == true { return }
+
+		presetQueue.append(target)
+		// Reflect public-preset targets in the user-visible selection; custom-channel targets are a
+		// (preset + channel) pair that the ModemPresets-only selection can't represent.
+		if !target.isCustomChannel, !selectedPresets.contains(preset) { selectedPresets.append(preset) }
+		Logger.discovery.info("📡 [Discovery] Auto-queued beacon target: \(target.label)")
+	}
+
 	func handleMeshPacket(_ packet: MeshPacket, portNum: PortNum) {
 		guard currentState == .dwell, let context = modelContext else { return }
 
@@ -589,7 +828,7 @@ final class DiscoveryScanEngine {
 		let hopsAway = hopStart > 0 ? hopStart - hopLimit : 0
 
 		// Find or create discovered node for this preset
-		var discoveredNode = session?.discoveredNodes.first(where: { $0.nodeNum == fromNodeNum && $0.presetName == activePreset?.name ?? "" })
+		var discoveredNode = session?.discoveredNodes.first(where: { $0.nodeNum == fromNodeNum && $0.presetName == activeTargetLabel })
 
 		if discoveredNode == nil {
 			let newNode = DiscoveredNodeEntity()
@@ -598,7 +837,7 @@ final class DiscoveryScanEngine {
 			newNode.hopCount = hopsAway
 			newNode.snr = packet.rxSnr
 			newNode.rssi = Int(packet.rxRssi)
-			newNode.presetName = activePreset?.name ?? ""
+			newNode.presetName = activeTargetLabel
 			newNode.session = session
 			newNode.presetResult = currentPresetResult
 			context.insert(newNode)
@@ -731,8 +970,8 @@ extension DiscoveryScanEngine {
 		// overrides and all — rather than rebuilding a partial config that would drop the
 		// user's frequency slot and other settings (#1952).
 		guard let homeLoRaConfig, let accessoryManager, let context = modelContext else {
-			Logger.discovery.info("📡 [Discovery] No home config to restore → Idle")
-			cleanupAndIdle()
+			Logger.discovery.info("📡 [Discovery] No home config to restore")
+			cleanupAfterScan()
 			return
 		}
 
@@ -741,7 +980,7 @@ extension DiscoveryScanEngine {
 			  let fromUser = connectedNode.user,
 			  let toUser = connectedNode.user else {
 			Logger.discovery.error("📡 [Discovery] Cannot restore home config — no connected node")
-			cleanupAndIdle()
+			cleanupAfterScan()
 			return
 		}
 
@@ -752,7 +991,7 @@ extension DiscoveryScanEngine {
 			Logger.discovery.error("📡 [Discovery] Failed to restore home config: \(error.localizedDescription)")
 		}
 
-		cleanupAndIdle()
+		cleanupAfterScan()
 	}
 
 	// MARK: - Session Finalization (T019)
@@ -848,7 +1087,22 @@ extension DiscoveryScanEngine {
 		Logger.discovery.info("📡 [Discovery] State: \(oldState) → \(newState)")
 	}
 
-	private func cleanupAndIdle() {
+	/// Clears the finished session and returns to idle, ready for `startScan()`. The view's New
+	/// Scan calls this. `cleanupAfterScan` leaves the session in place on purpose, so the
+	/// return to idle is the caller's to make; nothing else puts a finished engine back to idle.
+	func resetForNewScan() {
+		guard !isScanning else {
+			Logger.discovery.warning("📡 [Discovery] Cannot reset for a new scan — still scanning")
+			return
+		}
+		session = nil
+		transitionTo(.idle)
+	}
+
+	/// Tear the scan down and leave the finished session on screen, so its summary, map and
+	/// New Scan stay available until the user starts another scan (`resetForNewScan()` clears
+	/// the session and returns to idle). Without a session there is nothing to show, so go idle.
+	private func cleanupAfterScan() {
 		dwellTask?.cancel()
 		reconnectTimeoutTask?.cancel()
 		connectionObserver?.cancel()
@@ -865,7 +1119,10 @@ extension DiscoveryScanEngine {
 		homePreset = nil
 		homeLoRaConfig = nil
 		homePrimaryChannel = nil
-		transitionTo(.idle)
+		activeTarget = nil
+		activeTargetLabel = ""
+		scanChannelIsCustom = false
+		transitionTo(session == nil ? .idle : .complete)
 	}
 
 	// MARK: - Read Local Stats from SwiftData
@@ -880,9 +1137,11 @@ extension DiscoveryScanEngine {
 		}
 
 		// All local stats (metricsType == 4) persisted by MeshPackets, oldest → newest.
-		let allLocalStats = connectedNode.telemetries
-			.filter { $0.metricsType == 4 }
-			.sorted { ($0.time ?? .distantPast) < ($1.time ?? .distantPast) }
+		let localStatsDescriptor = FetchDescriptor<TelemetryEntity>(
+			predicate: TelemetryEntity.predicate(forNode: connectedNode.num, metricsType: 4),
+			sortBy: [SortDescriptor(\TelemetryEntity.time, order: .forward)]
+		)
+		let allLocalStats = (try? context.fetch(localStatsDescriptor)) ?? []
 
 		// Prefer the samples that arrived during THIS preset's dwell — they reflect the preset's
 		// frequency. Fall back to the single most recent sample if none landed in the window.
@@ -946,6 +1205,12 @@ extension DiscoveryScanEngine {
 
 extension DiscoveryScanEngine {
 
+	/// True while the active run is a seeded "Analyze Current Preset" pass — built from the full
+	/// local history rather than a live multi-preset scan. Read-only mirror of the private
+	/// `seedFromExistingData` flag so the setup/progress UI can show the collected-data span
+	/// alongside the short (~60s) dwell timer.
+	var isSeededRun: Bool { seedFromExistingData }
+
 	/// Starts a discovery scan limited to the radio's CURRENT modem preset, seeded with everything
 	/// already in SwiftData. The radio is already on this preset, so there's no config change or
 	/// reboot — the dwell begins immediately and `seedDiscoveredNodesFromDatabase()` folds in all
@@ -961,9 +1226,14 @@ extension DiscoveryScanEngine {
 			return
 		}
 
+		// Prefer the connected node's live LoRa preset. When no node/config is available — e.g.
+		// running offline with no radio connected — fall back to the last preset the app persisted
+		// in UserDefaults, then to LongFast. This lets "Analyze Current Preset" work fully offline.
 		let connectedNodeNum = Int64(UserDefaults.preferredPeripheralNum)
 		let preset = (getNodeInfo(id: connectedNodeNum, context: context)?.loRaConfig?.modemPreset)
-			.flatMap { ModemPresets(rawValue: Int($0)) } ?? .longFast
+			.flatMap { ModemPresets(rawValue: Int($0)) }
+			?? ModemPresets(rawValue: UserDefaults.modemPreset)
+			?? .longFast
 
 		selectedPresets = [preset]
 		seedFromExistingData = true
@@ -991,6 +1261,19 @@ extension DiscoveryScanEngine {
 			}
 		}
 
+		// Per-node sensor telemetry counts (single fetch, grouped by node): environment (1) and
+		// air-quality (3), matching the live scan's sensorPacketCount.
+		var sensorCounts: [Int64: Int] = [:]
+		var sensorDescriptor = FetchDescriptor<TelemetryEntity>(
+			predicate: #Predicate<TelemetryEntity> { $0.metricsType == 1 || $0.metricsType == 3 }
+		)
+		sensorDescriptor.propertiesToFetch = [\.nodeNum]
+		if let sensorRows = try? context.fetch(sensorDescriptor) {
+			for row in sensorRows {
+				if let num = row.ownerNodeNum { sensorCounts[num, default: 0] += 1 }
+			}
+		}
+
 		let allNodes = (try? context.fetch(FetchDescriptor<NodeInfoEntity>())) ?? []
 		// Skip the connected node and any node a live packet already added this dwell.
 		let candidates = allNodes.filter { node in
@@ -1002,42 +1285,77 @@ extension DiscoveryScanEngine {
 		let userLat = session.userLatitude
 		let userLon = session.userLongitude
 
+		// Snapshot every value the reveal needs in one synchronous pass, BEFORE the timed loop.
+		// The loop below awaits between batches for most of the dwell; live ingestion keeps
+		// mutating the store the whole time, and touching a `NodeInfoEntity`/`PositionEntity`
+		// whose row was pruned mid-reveal traps in SwiftData's persisted-property accessor
+		// (reproduced under a 100 pkt/s TCP stress replay). Plain values can't be invalidated.
+		struct SeededNodeSnapshot {
+			let nodeNum: Int64
+			let shortName: String
+			let longName: String
+			let hopCount: Int
+			let snr: Float
+			let rssi: Int
+			let isInfrastructure: Bool
+			let latitude: Double
+			let longitude: Double
+			let messageCount: Int
+			let sensorPacketCount: Int
+		}
+		let snapshots: [SeededNodeSnapshot] = candidates.map { node in
+			SeededNodeSnapshot(
+				nodeNum: node.num,
+				shortName: node.user?.shortName ?? "",
+				longName: node.user?.longName ?? "",
+				hopCount: Int(node.hopsAway),
+				snr: node.snr,
+				rssi: Int(node.rssi),
+				// Infrastructure roles: Router (2), Router Late (11), Client Base (12)
+				isInfrastructure: [2, 11, 12].contains(Int(node.user?.role ?? 0)),
+				latitude: node.latestPosition?.latitude ?? 0.0,
+				longitude: node.latestPosition?.longitude ?? 0.0,
+				messageCount: messageCounts[node.num] ?? 0,
+				// Sensor packets ≈ environment (1) + air-quality (3) telemetry the node has reported,
+				// matching the live scan's sensorPacketCount (.environmentMetrics + .airQualityMetrics).
+				sensorPacketCount: sensorCounts[node.num] ?? 0
+			)
+		}
+
 		// Spread the reveal across ~85% of the dwell (so it finishes before finalize), in batches
 		// over ~120 ticks for a smooth, accelerated fill regardless of mesh size.
 		let revealWindow = max(2.0, dwellDuration * 0.85)
 		let ticks = 120.0
 		let tick = max(0.08, revealWindow / ticks)
-		let batchSize = max(1, Int((Double(candidates.count) / ticks).rounded(.up)))
+		let batchSize = max(1, Int((Double(snapshots.count) / ticks).rounded(.up)))
 
 		var index = 0
 		var seeded = 0
-		while index < candidates.count {
+		while index < snapshots.count {
 			if Task.isCancelled { break }
-			let end = min(index + batchSize, candidates.count)
-			for node in candidates[index..<end] {
+			// A device switch can reset the container mid-scan; the session/result entities die
+			// with it. Stop revealing rather than trap on the next relationship write.
+			guard session.modelContext != nil, result.modelContext != nil else { break }
+			let end = min(index + batchSize, snapshots.count)
+			for snapshot in snapshots[index..<end] {
 				let dn = DiscoveredNodeEntity()
-				dn.nodeNum = node.num
-				dn.shortName = node.user?.shortName ?? ""
-				dn.longName = node.user?.longName ?? ""
-				let hops = Int(node.hopsAway)
-				dn.hopCount = hops
-				dn.neighborType = hops <= 1 ? "direct" : "mesh"
-				dn.snr = node.snr
-				dn.rssi = Int(node.rssi)
-				// Infrastructure roles: Router (2), Router Late (11), Client Base (12)
-				dn.isInfrastructure = [2, 11, 12].contains(Int(node.user?.role ?? 0))
-				if let pos = node.positions.last {
-					dn.latitude = pos.latitude ?? 0.0
-					dn.longitude = pos.longitude ?? 0.0
-					if userLat != 0.0 || userLon != 0.0, dn.latitude != 0.0 || dn.longitude != 0.0 {
-						let userLocation = CLLocation(latitude: userLat, longitude: userLon)
-						let nodeLocation = CLLocation(latitude: dn.latitude, longitude: dn.longitude)
-						dn.distanceFromUser = userLocation.distance(from: nodeLocation)
-					}
+				dn.nodeNum = snapshot.nodeNum
+				dn.shortName = snapshot.shortName
+				dn.longName = snapshot.longName
+				dn.hopCount = snapshot.hopCount
+				dn.neighborType = snapshot.hopCount <= 1 ? "direct" : "mesh"
+				dn.snr = snapshot.snr
+				dn.rssi = snapshot.rssi
+				dn.isInfrastructure = snapshot.isInfrastructure
+				dn.latitude = snapshot.latitude
+				dn.longitude = snapshot.longitude
+				if userLat != 0.0 || userLon != 0.0, snapshot.latitude != 0.0 || snapshot.longitude != 0.0 {
+					let userLocation = CLLocation(latitude: userLat, longitude: userLon)
+					let nodeLocation = CLLocation(latitude: snapshot.latitude, longitude: snapshot.longitude)
+					dn.distanceFromUser = userLocation.distance(from: nodeLocation)
 				}
-				dn.messageCount = messageCounts[node.num] ?? 0
-				// Sensor packets ≈ environment (1) + air-quality (2) telemetry the node has reported.
-				dn.sensorPacketCount = node.telemetries.filter { $0.metricsType == 1 || $0.metricsType == 2 }.count
+				dn.messageCount = snapshot.messageCount
+				dn.sensorPacketCount = snapshot.sensorPacketCount
 				dn.presetName = presetName
 				dn.session = session
 				dn.presetResult = result
@@ -1047,7 +1365,7 @@ extension DiscoveryScanEngine {
 				seeded += 1
 			}
 			index = end
-			if index < candidates.count {
+			if index < snapshots.count {
 				try? await Task.sleep(for: .seconds(tick))
 			}
 		}
@@ -1112,6 +1430,49 @@ extension DiscoveryScanEngine {
 		} catch {
 			// Leave the snapshot in place so restore still runs; surface the failure.
 			Logger.discovery.error("📡 [Discovery] Failed to set default public channel: \(error.localizedDescription)")
+		}
+	}
+
+	/// Tunes the primary channel for a scan target. Custom-channel beacon targets switch the radio
+	/// to the offered channel (name + PSK) so the dwell lands on that mesh's frequency and can
+	/// decode it; public/manual targets switch back to the default public channel only when a
+	/// previous custom target left the radio tuned away. Channel changes don't reboot, so this runs
+	/// while the link is up, ahead of the (rebooting) preset change. The user's real channel is
+	/// snapshotted the first time we tune away and restored verbatim in `restorePrimaryChannel()`.
+	private func applyChannel(for target: ScanTarget) async {
+		guard let accessoryManager, let context = modelContext else { return }
+		let connectedNodeNum = Int64(UserDefaults.preferredPeripheralNum)
+		guard let connectedNode = getNodeInfo(id: connectedNodeNum, context: context),
+			  let fromUser = connectedNode.user,
+			  let primary = connectedNode.myInfo?.channels.first(where: { $0.role == 1 }) else { return }
+
+		if target.isCustomChannel, let name = target.channelName, let psk = target.channelPSK {
+			// Snapshot the real primary once so restore returns to it, even if we began the scan on
+			// the default public channel (where prepareDefaultPublicChannel took no snapshot).
+			if homePrimaryChannel == nil { homePrimaryChannel = channelProto(from: primary) }
+			var channel = channelProto(from: primary)
+			channel.settings.name = name
+			channel.settings.psk = psk
+			do {
+				_ = try await accessoryManager.saveChannel(channel: channel, fromUser: fromUser, toUser: fromUser)
+				scanChannelIsCustom = true
+				Logger.discovery.info("📡 [Discovery] Tuned primary channel to beacon channel for the scan")
+			} catch {
+				Logger.discovery.error("📡 [Discovery] Failed to set beacon channel: \(error.localizedDescription)")
+			}
+		} else if scanChannelIsCustom {
+			// Public/manual target following a custom one: revert to the default public channel so the
+			// dwell hears the public mesh again.
+			var channel = channelProto(from: primary)
+			channel.settings.name = ""
+			channel.settings.psk = Self.defaultChannelKey
+			do {
+				_ = try await accessoryManager.saveChannel(channel: channel, fromUser: fromUser, toUser: fromUser)
+				scanChannelIsCustom = false
+				Logger.discovery.info("📡 [Discovery] Reverted primary channel to the default public channel")
+			} catch {
+				Logger.discovery.error("📡 [Discovery] Failed to revert to public channel: \(error.localizedDescription)")
+			}
 		}
 	}
 

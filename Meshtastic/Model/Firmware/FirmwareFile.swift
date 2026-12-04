@@ -50,6 +50,8 @@ extension FirmwareFile {
 		case notDownloaded
 		case downloading
 		case downloaded
+		/// The release has no artifact for this board's target — it predates the board.
+		case unavailable
 		case error(String)
 	}
 	
@@ -64,24 +66,49 @@ extension FirmwareFile {
 	
 	static let localFirmwareStorageURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
 	static let remoteFirmwareURLPrefix = URL(string: "https://raw.githubusercontent.com/meshtastic/meshtastic.github.io/master/")!
+	/// Nightly builds are served flat at the root of their own host, which each build overwrites.
+	static let nightlyFirmwareURLPrefix = URL(string: "https://nightly.meshtastic.org/")!
+
+	/// Where a release's artifacts live: a directory per version for tagged releases,
+	/// the root of the nightly host for the nightly.
+	static func remoteDirectory(for releaseType: ReleaseType, version: String) -> URL {
+		releaseType == .nightly
+			? nightlyFirmwareURLPrefix
+			: remoteFirmwareURLPrefix.appendingPathComponent("firmware-\(version)")
+	}
 }
 
 class FirmwareFile: ObservableObject, Hashable, Equatable {
 	let localUrl: URL
 	let remoteUrl: URL?
+	/// Remote artifact URLs to try in order: region/locale-tagged variants
+	/// first (when the node's LoRa region prefers localized-font firmware),
+	/// generic artifact last. `remoteUrl` is the first candidate.
+	let remoteUrlCandidates: [URL]
 	let versionId: String
 	let platformioTarget: String
 	let releaseType: ReleaseType
 	@Published var status: DownloadStatus
+	/// One availability probe per file; the rows are rebuilt on every list refresh.
+	private var hasCheckedAvailability = false
 	let firmwareType: FirmwareType
 	let architecture: Architecture
 	let releaseNotes: String?
 	
 	let versionMajor, versionMinor, versionPatch: Int
 	
-	init(firmware: FirmwareReleaseEntity, hardware: DeviceHardwareEntity, type: FirmwareType? = nil) throws {
-		// Get the target and architecture from the given DeviceHardwareEntity
-		guard let target = hardware.platformioTarget else { throw FirmwareFileError.unknownTarget }
+	init(
+		firmware: FirmwareReleaseEntity,
+		hardware: DeviceHardwareEntity,
+		platformioTarget: String? = nil,
+		type: FirmwareType? = nil,
+		localeTags: [String] = []
+	) throws {
+		// Keep artifact identity separate from fallback hardware metadata. A flavor target such as
+		// `thinknode_m1-inkhud` must never silently become the catalog's `thinknode_m1` target.
+		guard let target = platformioTarget ?? hardware.platformioTarget, !target.isEmpty else {
+			throw FirmwareFileError.unknownTarget
+		}
 		self.platformioTarget = target
 
 		guard let architecture = hardware.architecture.flatMap({ Architecture(rawValue: $0) }) else {
@@ -120,10 +147,15 @@ class FirmwareFile: ObservableObject, Hashable, Equatable {
 		let fileNameVersion = versionId.hasPrefix("v") ? String(versionId.dropFirst()) : versionId
 		let fileName = "firmware-\(target)-\(fileNameVersion)\(firmwareType)"
 		self.localUrl = FirmwareFile.localFirmwareStorageURL.appendingPathComponent(fileName)
-		self.remoteUrl = FirmwareFile.remoteFirmwareURLPrefix
-			.appendingPathComponent("firmware-\(fileNameVersion)")
-			.appendingPathComponent(fileName)
-		
+		self.remoteUrlCandidates = Self.makeRemoteURLCandidates(
+			directory: Self.remoteDirectory(for: releaseType, version: fileNameVersion),
+			target: target,
+			version: fileNameVersion,
+			firmwareType: firmwareType,
+			localeTags: localeTags
+		)
+		self.remoteUrl = self.remoteUrlCandidates.first
+
 		if FileManager.default.fileExists(atPath: localUrl.path) {
 			self.status = .downloaded
 		} else {
@@ -132,7 +164,7 @@ class FirmwareFile: ObservableObject, Hashable, Equatable {
 	}
 	
 	@MainActor
-	init(localFile url: URL) throws {
+	init(localFile url: URL, fallbackArchitecture: Architecture? = nil) throws {
 		self.localUrl = url
 		
 		let fileName = url.lastPathComponent
@@ -213,7 +245,8 @@ class FirmwareFile: ObservableObject, Hashable, Equatable {
 			throw FirmwareFileError.unknownArchitecture
 		}
 		let architecture = hardwareResult?.architecture.flatMap { Architecture(rawValue: $0) }
-		
+			?? fallbackArchitecture
+
 		guard let architecture else { throw FirmwareFileError.unknownArchitecture }
 		self.architecture = architecture
 		
@@ -236,36 +269,73 @@ class FirmwareFile: ObservableObject, Hashable, Equatable {
 		self.releaseNotes = releaseNotes
 		
 		let fileNameVersion = versionId.hasPrefix("v") ? String(versionId.dropFirst()) : versionId
-		self.remoteUrl = FirmwareFile.remoteFirmwareURLPrefix
-			.appendingPathComponent("firmware-\(fileNameVersion)")
+		self.remoteUrl = FirmwareFile.remoteDirectory(for: releaseType, version: fileNameVersion)
 			.appendingPathComponent(fileName)
+		self.remoteUrlCandidates = [self.remoteUrl].compactMap { $0 }
 	}
 	
+	/// Ask whether this release actually ships a build for the board's target, so a
+	/// release older than the board reads as unavailable instead of offering a download
+	/// that 404s. Checks every candidate the download would try, and only calls the
+	/// release unavailable when all of them are missing — a locale variant on its own is
+	/// still a build. Anything other than a clean 404 leaves the download on offer.
+	@MainActor
+	func checkAvailability() async {
+		guard !hasCheckedAvailability, status == .notDownloaded,
+		      !remoteUrlCandidates.isEmpty else { return }
+		hasCheckedAvailability = true
+		for candidateRemoteUrl in remoteUrlCandidates {
+			var request = URLRequest(url: candidateRemoteUrl)
+			request.httpMethod = "HEAD"
+			guard let (_, response) = try? await URLSession.shared.data(for: request),
+			      let httpResponse = response as? HTTPURLResponse else { return }
+			if httpResponse.statusCode != 404 { return }
+		}
+		status = .unavailable
+	}
+
 	@MainActor
 	func download() async throws {
-		guard let remoteUrl else {
+		guard !remoteUrlCandidates.isEmpty else {
 			throw FirmwareFileError.unknownRemoteURL
 		}
-		do {
-			let (tempLocalUrl, response) = try await URLSession.shared.download(from: remoteUrl)
 
-			if let httpResponse = response as? HTTPURLResponse, !(200...299).contains(httpResponse.statusCode) {
-				throw URLError(.badServerResponse)
+		// Try each candidate in order (locale-tagged variants first, generic
+		// last); a release without a locale variant 404s and falls through.
+		var lastError: Error?
+		var missingCandidates = 0
+		for candidateRemoteUrl in remoteUrlCandidates {
+			try Task.checkCancellation()
+			do {
+				let (tempLocalUrl, response) = try await URLSession.shared.download(from: candidateRemoteUrl)
+
+				if let httpResponse = response as? HTTPURLResponse, !(200...299).contains(httpResponse.statusCode) {
+					if httpResponse.statusCode == 404 {
+						missingCandidates += 1
+					}
+					throw URLError(.badServerResponse)
+				}
+
+				if FileManager.default.fileExists(atPath: localUrl.path) {
+					try FileManager.default.removeItem(at: localUrl)
+				}
+
+				try FileManager.default.moveItem(at: tempLocalUrl, to: localUrl)
+				self.status = .downloaded
+				return
+			} catch let urlError as URLError where urlError.code == .cancelled {
+				throw urlError
+			} catch {
+				lastError = error
 			}
-
-			if FileManager.default.fileExists(atPath: localUrl.path) {
-				try FileManager.default.removeItem(at: localUrl)
-			}
-
-			try FileManager.default.moveItem(at: tempLocalUrl, to: localUrl)
-
-			self.status = .downloaded
-
-		} catch {
-			try? FileManager.default.removeItem(at: localUrl)
-			self.status = .error(error.localizedDescription)
-			throw error
 		}
+
+		try? FileManager.default.removeItem(at: localUrl)
+		let finalError = lastError ?? URLError(.badServerResponse)
+		// Every candidate 404ing means this release has no build for the board, which is
+		// not a download failure — releases older than the board never will have one.
+		self.status = missingCandidates == remoteUrlCandidates.count ? .unavailable : .error(finalError.localizedDescription)
+		throw finalError
 	}
 	
 	static func validFilenameSuffixes(forArchitecture: Architecture) -> [FirmwareType] {
@@ -297,5 +367,26 @@ class FirmwareFile: ObservableObject, Hashable, Equatable {
 		hasher.combine(releaseType)
 		hasher.combine(firmwareType)
 		hasher.combine(architecture)
+	}
+
+	private static func makeRemoteURLCandidates(
+		directory: URL,
+		target: String,
+		version: String,
+		firmwareType: FirmwareType,
+		localeTags: [String]
+	) -> [URL] {
+		var fileNames: [String] = []
+		var seen = Set<String>()
+		func append(_ value: String) {
+			guard !seen.contains(value) else { return }
+			seen.insert(value)
+			fileNames.append(value)
+		}
+		for tag in localeTags where !tag.isEmpty {
+			append("firmware-\(target)-\(version)-\(tag)\(firmwareType.rawValue)")
+		}
+		append("firmware-\(target)-\(version)\(firmwareType.rawValue)")
+		return fileNames.map { directory.appendingPathComponent($0) }
 	}
 }

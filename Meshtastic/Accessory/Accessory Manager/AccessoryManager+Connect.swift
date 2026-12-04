@@ -7,6 +7,7 @@
 
 import Foundation
 import OSLog
+import SwiftData
 import MeshtasticProtobufs
 import CoreBluetooth
 
@@ -24,6 +25,8 @@ extension AccessoryManager {
 		retries: Int? = nil
 	) async throws {
 		Logger.transport.info("AccessoryManager.connect(to: \(device.name, privacy: .public), withConnection: \(withConnection != nil), wantConfig: \(wantConfig), wantDatabase: \(wantDatabase), versionCheck: \(versionCheck), refreshDeviceHardwareFromAPI: \(refreshDeviceHardwareFromAPI))")
+		// A radio writes to the store as soon as it connects; older data is brought in first.
+		await StoreUpgrade.waitUntilFinished()
 		// Prevent new connection if one is active
 		if activeConnection != nil {
 			throw AccessoryError.connectionFailed("Already connected to a device")
@@ -35,16 +38,41 @@ extension AccessoryManager {
 		
 		// Clear any errors and stale state from last connection
 		lastConnectionError = nil
+		firmwareUpdateRequired = false
 		self.activeDeviceNum = nil
+		self.connectedLoRaRegionCode = nil
 		packetsSent = 0
 		packetsReceived = 0
+		packetsAtLastIngestRecycle = 0
 		expectedNodeDBSize = nil
-	
+
 		self.allowDisconnect = true
 		self.userRequestedConnectionCancellation = false
-		
+
+		// On a first-ever BLE connection, iOS presents the pairing PIN sheet during
+		// characteristic subscription (Step 1). The user needs time to read and type a
+		// 6-digit PIN, so give the connect step a long window in that case. Already-bonded
+		// peripherals (and non-BLE transports) keep the fast timeout so a dead/out-of-range
+		// radio still fails quickly on reconnect.
+		// One-time migration: seed pairedPeripheralIds from the legacy preferredPeripheralId so
+		// users upgrading to this build (empty pairedPeripheralIds) don't pay the long pairing
+		// window on the first reconnect to a radio they already paired before. After this runs
+		// once, the preferred-peripheral fallback is never consulted again — the remember/forget
+		// lifecycle in BLEConnection becomes the sole source of truth. That way a bond the user
+		// later removes (e.g. via iOS Settings > Bluetooth) self-heals back to the long pairing
+		// window instead of being pinned to the fast reconnect timeout forever.
+		if !UserDefaults.migratedPreferredPeripheralPairing {
+			UserDefaults.migratedPreferredPeripheralPairing = true
+			if let preferredUUID = UUID(uuidString: UserDefaults.preferredPeripheralId) {
+				UserDefaults.rememberPairedPeripheral(preferredUUID)
+			}
+		}
+		let knownBonded = UserDefaults.isPairedPeripheral(device.id)
+		let isFirstTimeBLEBond = device.transportType == .ble && !knownBonded
+		let connectStepTimeout: Duration = isFirstTimeBLEBond ? .seconds(90) : .seconds(5)
+
 		// Prepare to connect
-		self.connectionStepper = SequentialSteps(maxRetries: retries ?? maxRetries, retryDelay: retryDelay) {
+		let stepper = SequentialSteps(maxRetries: retries ?? maxRetries, retryDelay: retryDelay) {
 			
 			// Step 0
 			Step { @MainActor retryAttempt in
@@ -57,10 +85,13 @@ extension AccessoryManager {
 					self.updateState(.connecting)
 				}
 				self.updateDevice(deviceId: device.id, key: \.connectionState, value: .connecting)
+				// Lockdown: reset per-connection state. Firmware requires re-auth on every
+				// new BLE connection even if storage is already unlocked.
+				self.lockdownCoordinator?.onConnect(peripheralID: device.id)
 			}
 			
 			// Step 1: Setup the connection
-			Step(timeout: .seconds(5)) { @MainActor _ in
+			Step(timeout: connectStepTimeout) { @MainActor _ in
 				Logger.transport.info("🔗👟[Connect] Step 1: connection to \(device.id, privacy: .public)")
 				do {
 					let connection: Connection
@@ -79,8 +110,21 @@ extension AccessoryManager {
 					}
 					self.activeConnection = (device: device, connection: connection)
 					self.activeDeviceNum = device.num
-				} catch let error as CBError where error.code == .peerRemovedPairingInformation {
-					await self.connectionStepper?.cancelCurrentlyExecutingStep(withError: AccessoryError.coreBluetoothError(error), cancelFullProcess: true)
+					// The mesh-traffic monitor (map flyover gate) self-starts its decay timer on the
+					// first inbound packet and is cleared by Step 0's closeConnection() reset(), so
+					// there's no explicit start to make here — it stays correct across connect retries.
+				} catch let error where BLEConnection.terminatesConnectRetries(error) {
+					// A lost bond, or a PIN this platform can't enter, cannot be fixed by retrying
+					// or reconnecting — the user has to forget the device in iOS Settings, or change
+					// the radio's pairing mode from another device. The old catch matched only the
+					// raw CBError, but the transport maps that into AccessoryError.bondLost before
+					// throwing, so the mapped error fell through to retryAll and looped. Kill
+					// auto-reconnect before cancelling or discovery immediately starts the loop again.
+					self.shouldAutomaticallyConnectToPreferredPeripheralAfterError = false
+					self.autoReconnectSuspendedForSession = true
+					let terminal = error as? AccessoryError ?? AccessoryError.bondLost
+					self.lastConnectionError = terminal
+					await self.connectionStepper?.cancelCurrentlyExecutingStep(withError: terminal, cancelFullProcess: true)
 				}
 			}
 			
@@ -102,8 +146,11 @@ extension AccessoryManager {
 				}
 				Logger.transport.info("🔗👟 [Connect] Step 3: Send wantConfig (config)")
 				try await self.sendWantConfig()
-				// Always refresh bundled device catalog so hardware info and "I want one" links
-				// are present after any database clear, regardless of who initiated the connect.
+				// Always refresh the bundled device catalog so hardware metadata is present after any
+				// database clear, regardless of who initiated the connect. Metadata only: this call is
+				// awaited inside a 30s Step budget, so it must stay local (issue #2196). Device images
+				// and the "I want one" msh.to links are network-backed and are restored by the detached
+				// pass below instead.
 				do {
 					Logger.transport.info("🔗👟 [Connect] Step 3a: Refresh bundled Meshtastic device hardware data")
 					try await MeshtasticAPI.shared.refreshBundledDevicesData()
@@ -112,15 +159,24 @@ extension AccessoryManager {
 					Logger.services.warning("Failed to refresh bundled device hardware data after config completion: \(error.localizedDescription, privacy: .public)")
 				}
 
-				if refreshDeviceHardwareFromAPI {
-					Logger.transport.info("🔗👟 [Connect] Step 3b: Refresh Meshtastic device hardware API data")
-					Task.detached(priority: .utility) {
-						do {
-							try await MeshtasticAPI.shared.refreshDevicesAPIData()
-							Logger.services.info("✅ [MeshtasticAPI] Refreshed device hardware data after config completion")
-						} catch {
-							Logger.services.warning("Failed to refresh device hardware data after config completion: \(error.localizedDescription, privacy: .public)")
-						}
+				// Step 3b: images and msh.to links. `clearDatabase` batch-deletes
+				// DeviceHardwareImageEntity and DeviceLinkEntity, and a NodeDB/factory reset or a
+				// device switch clears mid-session and then reconnects — so launch-time population is
+				// already gone by the time we get here and something on the connect path has to
+				// restore them. Detached on purpose: both halves hit the network and must never be
+				// awaited inside this Step's 30s budget. `refreshDeviceHardwareFromAPI` defaults to
+				// false, so the bundle-only pass is what runs on a normal reconnect; it resolves
+				// images from the app bundle and msh.to links from the bundled urls.json.
+				Logger.transport.info("🔗👟 [Connect] Step 3b: Refresh device images and msh.to links")
+				// Held on the manager so closeConnection can cancel it: on a captive portal the pass's
+				// image HEADs would otherwise hang ~60s past a disconnect. A prior pass from a rapid
+				// reconnect is cancelled before the new one replaces the handle.
+				self.deviceRefreshTask?.cancel()
+				self.deviceRefreshTask = Task.detached(priority: .utility) {
+					if refreshDeviceHardwareFromAPI {
+						await MeshtasticAPI.shared.refreshDevicesPreferringAPI()
+					} else {
+						await MeshtasticAPI.shared.refreshDeviceImagesAndLinks()
 					}
 				}
 			}
@@ -136,23 +192,35 @@ extension AccessoryManager {
 			}
 			
 			// Step 5: Send WantConfig (database)
-			Step(timeout: .seconds(3.0), onFailure: .retryStep(attempts: 3)) { @MainActor _ in
+			Step(timeout: .seconds(10.0), onFailure: .retryStep(attempts: 3)) { @MainActor _ in
 				guard wantDatabase else {
 					Logger.transport.info("👟 [Connect] Step 5: wantDatabase = false, skipping wantDatabase")
+					return
+				}
+				// A retry of this step must never re-request the dump while one is already
+				// streaming: the radio would restart the node DB from the top and the two dumps
+				// would interleave (slow connects, duplicate processing). If nodes are already
+				// arriving, treat the request as delivered and let Step 5a's gate do the waiting.
+				if case .retrievingDatabase(let nodeCount) = self.state, nodeCount > 0 {
+					Logger.transport.info("🔗👟 [Connect] Step 5: node dump already streaming (\(nodeCount) nodes) — not re-requesting")
 					return
 				}
 				Logger.transport.info("🔗👟 [Connect] Step 5: Send wantConfig (database)")
 				self.updateState(.retrievingDatabase(nodeCount: 0))
 				self.allowDisconnect = true
-				
+
 				Logger.transport.info("🔗 Saving preferredPeripheralId: \(device.id.uuidString)")
 				UserDefaults.preferredPeripheralId = device.id.uuidString
-				
+
 				try await self.sendWantDatabase()
 			}
 			
 			// Step 5a: Wait for end of WantConfig (database)
-			Step { @MainActor _ in
+			// Bounded like its sibling steps: without a timeout, a malicious/misbehaving radio
+			// that completes config but never sends the database-complete nonce would wedge the
+			// connect flow in .retrievingDatabase forever (no watchdog until Step 8). 120s is
+			// generous for a large legitimate node-DB dump.
+			Step(timeout: .seconds(120)) { @MainActor _ in
 				guard wantDatabase else {
 					Logger.transport.info("👟 [Connect] Step 4: wantDatabase = false, skipping waitForWantDatabase")
 					return
@@ -184,10 +252,11 @@ extension AccessoryManager {
 				// TODO: do we really need to store the firmware version in the UserDefaults?
 				UserDefaults.firmwareVersion = String(version)
 				
-				let supportedVersion = self.checkIsVersionSupported(forVersion: self.minimumVersion)
-				if !supportedVersion {
-					throw AccessoryError.connectionFailed("🚨" + "Update Your Firmware".localized)
-				}
+				// Below-minimum firmware keeps its connection. Throwing here used to retry the
+				// whole process and then disconnect, which left the user no way to update the
+				// radio from the app. The gate in ContentView blocks everything but the
+				// firmware update screen instead.
+				self.firmwareUpdateRequired = !self.checkIsVersionSupported(forVersion: self.minimumVersion)
 			}
 			
 			// Step 7: Update UI and status to connected
@@ -215,12 +284,31 @@ extension AccessoryManager {
 				if let activeDevice = self.activeConnection?.device, activeDevice.isManualConnection {
 					ManualConnectionList.shared.insert(device: activeDevice)
 				}
+
+				// Refresh the Messages sharing snapshot here rather than only off the database
+				// completion: a background BLE restoration of an already-connected peripheral
+				// reconnects with wantDatabase false (BLETransport's `.connected` case), so that
+				// completion never fires and the extension is left reporting no radio. Every
+				// connect path reaches this step.
+				if let activeDeviceNum = self.activeDeviceNum {
+					MeshShareSnapshotBuilder.refresh(nodeNum: activeDeviceNum, context: self.context)
+					WidgetDataBroker.shared.refresh(.config)
+				}
+
+				// Best-effort: the notifier bounds stale API refresh and cannot roll back a completed connect.
+				await FirmwareUpdateNotifier.notifyIfNeeded(accessoryManager: self)
 			}
 			
 			// Step 8: Update UI and status to connected
 			Step { @MainActor _ in
 				Logger.transport.debug("🔗👟 [Connect] Step 8: Initialize MQTT and Location Provider")
 				self.stopDiscovery()
+				// Prune stale nodes now that the dump is in, instead of at the head of
+				// sendWantConfig where the fetch+delete+save serialized ahead of the whole
+				// handshake on the ingestion actor. Post-dump lastHeard values also make the
+				// pruning decisions more accurate.
+				_ = await MeshPackets.shared.clearStaleNodes(nodeExpireDays: Int(UserDefaults.purgeStaleNodeDays))
+				await MeshPackets.shared.pruneNeighborLinksAndSave()
 				await self.initializeMqtt()
 				self.initializeLocationProvider()
 				if transport.requiresPeriodicHeartbeat {
@@ -228,8 +316,13 @@ extension AccessoryManager {
 				}
 				
 				if let device = self.activeConnection?.device {
+					// On a reconnect the device metadata can land after the connection is up, so
+					// `device.firmwareVersion` is briefly nil here and the action used to report
+					// nothing at all. Fall back to what this node last told us, read from its own
+					// stored metadata — not `UserDefaults.firmwareVersion`, which holds whichever
+					// radio was checked last and would report that one's version against this one.
 					var version: String?
-					if let firmwareVersion = device.firmwareVersion {
+					if let firmwareVersion = device.firmwareVersion ?? self.storedFirmwareVersion(for: device.num) {
 						if let lastDotIndex = firmwareVersion.lastIndex(of: ".") {
 							version = String(firmwareVersion[...(lastDotIndex)].dropLast())
 						} else {
@@ -245,26 +338,68 @@ extension AccessoryManager {
 												  connectionRestored: connectionWasRestored))
 				}
 			}
+
+			// Step 9: Confirm the link is still up before calling it connected
+			Step { @MainActor _ in
+				try await self.confirmLinkIsUp()
+			}
 		}
+		self.connectionStepper = stepper
 		
 		// Run the connection process
 		do {
-			try await connectionStepper?.run()
+			try await stepper.run()
 			Logger.transport.debug("🔗 [Connect] ConnectionStepper completed.")
+			// The scan pause covers the whole handshake — pairing happens during the
+			// notify subscription, after the link comes up — so resume only now that
+			// every step finished. Failed attempts resume via connectionDidDisconnect.
+			if let bleTransport = transportForType(.ble) as? BLETransport {
+				await bleTransport.resumeScanningAfterConnectionEstablished()
+			}
 		} catch AccessoryError.tooManyRetries {
 			self.lastConnectionError = AccessoryError.tooManyRetries
 			try await self.closeConnection()
 			updateState(.discovering)
 		} catch {
-			Logger.transport.error("🔗 [Connect] Error returned by connectionStepper: \(error)")
+			Logger.transport.error("🔗 [Connect] Error returned by connectionStepper: \(error, privacy: .public)")
 			try await self.closeConnection()
 			updateState(.discovering)
 			self.lastConnectionError = error
 		}
 		
-		// All done, one way or another, clean up
-		self.connectionStepper = nil
+		// All done, one way or another, clean up. A connect started meanwhile, after a drop
+		// that came in once these steps had finished, has stored its own stepper: leave that one.
+		if self.connectionStepper === stepper {
+			self.connectionStepper = nil
+		}
 	}
+	/// Throws unless the active connection reports itself connected. The connect process ends
+	/// with this, so a link that dropped while it ran fails the attempt instead of being
+	/// reported as connected, whether or not the disconnect event reached the process.
+	///
+	/// For Bluetooth this is the peripheral's own state, which Core Bluetooth updates as soon as
+	/// the link drops. For TCP it's the socket's state, which can stay ready until the heartbeat
+	/// notices a dead link, so there this only catches a drop the socket already knows about.
+	func confirmLinkIsUp() async throws {
+		guard let connection = activeConnection?.connection, await connection.isConnected else {
+			Logger.transport.error("🔗 [Connect] The link dropped while connecting; failing this attempt")
+			throw AccessoryError.disconnected("The link dropped while connecting")
+		}
+	}
+
+	/// The firmware version this node last reported, from its own stored metadata.
+	///
+	/// Per node on purpose. `UserDefaults.firmwareVersion` holds whichever radio was version
+	/// checked last, so using it here would report one radio's firmware against another when
+	/// a second radio connects before its metadata arrives.
+	func storedFirmwareVersion(for nodeNum: Int64?) -> String? {
+		guard let nodeNum else { return nil }
+		let descriptor = FetchDescriptor<NodeInfoEntity>(predicate: #Predicate { $0.num == nodeNum })
+		guard let stored = try? context.fetch(descriptor).first?.metadata?.firmwareVersion,
+			  !stored.isEmpty else { return nil }
+		return stored
+	}
+
 }
 
 // Sequentially stepped tasks
@@ -317,7 +452,12 @@ actor SequentialSteps {
 	
 	func run() async throws {
 		self.isRunning = true
+		defer { isRunning = false }
 		retryLoop: for attempt in 0..<maxRetries {
+			// An error reported during the previous attempt belongs to that attempt's connection.
+			if !cancelled {
+				externalError = nil
+			}
 			for stepNumber in 0..<steps.count {
 				if cancelled {
 					throw externalError ?? CancellationError()
@@ -372,6 +512,14 @@ actor SequentialSteps {
 							}
 						}
 					}
+					// The connection reported an error while this step ran, but the step finished
+					// anyway — not every step throws when cancelled. Fail the attempt here instead
+					// of carrying on to the next step and reporting a dead link as connected.
+					// Left set: a cancelled process rethrows it at the top of the next pass.
+					if let externalError {
+						Logger.transport.error("[Sequential Steps] Connection reported an error during step \(stepNumber, privacy: .public), which finished anyway; failing this attempt: \(externalError.localizedDescription, privacy: .public)")
+						throw externalError
+					}
 				} catch {
 					switch error {
 					case let SequentialStepError.timeout(stepNumber, afterWaiting):
@@ -379,22 +527,23 @@ actor SequentialSteps {
 					default:
 						Logger.transport.error("[Outer Step Retry Loop] Sequential process failed on step \(stepNumber) with error: \(error.localizedDescription, privacy: .public)")
 					}
+					// A cancelled process ends here with its error. Going round the retry loop
+					// would, on the last attempt, end it with tooManyRetries instead.
+					if cancelled {
+						throw externalError ?? error
+					}
 					switch currentStep.failureBehavior {
 					case .retryAll, .retryStep:
 						// TODO: we could have a .retryStepAndFail and a .retryStepAndContinue instead of just .retryStep to clarify the behavior here
 						continue retryLoop
 					case .fail:
-						isRunning = false
 						throw error
 					}
 				}
 			}
 			// We have finished all steps
-			isRunning = false
 			return
 		}
-		isRunning = false
-		// return
 		throw AccessoryError.tooManyRetries
 	}
 	
@@ -403,13 +552,20 @@ actor SequentialSteps {
 		self.currentlyExecutingStep?.cancel()
 	}
 	
-	func cancelCurrentlyExecutingStep(withError: Error?, cancelFullProcess: Bool = false) {
+	/// Hands an error from the connection to the running process.
+	///
+	/// Returns false if the process is no longer running, in which case nothing will act on
+	/// the error and the caller has to tear the connection down itself.
+	@discardableResult
+	func cancelCurrentlyExecutingStep(withError: Error?, cancelFullProcess: Bool = false) -> Bool {
+		guard isRunning else { return false }
 		self.externalError = withError
 		if cancelFullProcess {
 			cancel()
 		} else {
 			self.currentlyExecutingStep?.cancel()
 		}
+		return true
 	}
 	
 	func executeWithTimeout<ReturnType>(stepNumber: Int, timeout: Duration, operation: @escaping @Sendable () async throws -> ReturnType) -> Task<ReturnType, Error> {

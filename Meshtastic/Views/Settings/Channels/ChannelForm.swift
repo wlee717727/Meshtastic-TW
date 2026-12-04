@@ -23,6 +23,13 @@ struct ChannelForm: View {
 	@Binding var hasChanges: Bool
 	@Binding var hasValidKey: Bool
 	@Binding var supportedVersion: Bool
+	/// The primary channel's key, which a secondary with an empty key uses.
+	var primaryKey: Data?
+
+	/// A key that does not decode counts as empty, so precise location stays off while it is edited.
+	private var usesPublicKey: Bool {
+		ChannelIdentity.usesPublicKey(Data(base64Encoded: channelKey) ?? Data(), primary: channelRole == 1 ? nil : primaryKey)
+	}
 
 	var body: some View {
 		Form {
@@ -48,6 +55,15 @@ struct ChannelForm: View {
 							hasChanges = true
 						}
 					}
+					if ChannelEntity.isReservedModuleName(channelName) {
+						Label {
+							Text("\"\(channelName)\" is a reserved module channel name and will not appear in the Messages channel list. Pick a different name for a messaging channel.")
+								.font(.callout)
+						} icon: {
+							Image(systemName: "exclamationmark.triangle.fill")
+						}
+						.foregroundColor(.orange)
+					}
 					HStack {
 						Picker("Key Size", selection: $channelKeySize) {
 							Text("Empty").tag(0)
@@ -72,6 +88,7 @@ struct ChannelForm: View {
 						.buttonStyle(.bordered)
 						.buttonBorderShape(.capsule)
 						.controlSize(.small)
+						.accessibilityLabel(String(localized: "Generate channel key", comment: "VoiceOver label for the generate channel key button"))
 					}
 					HStack(alignment: .center) {
 						Text("Key")
@@ -136,7 +153,7 @@ struct ChannelForm: View {
 					}
 
 					if positionsEnabled {
-						if (channelKey != "AQ==" && channelKeySize > 1)  && channelRole > 0 {
+						if !usesPublicKey && channelRole > 0 {
 							VStack(alignment: .leading) {
 								Toggle(isOn: $preciseLocation) {
 									Label("Precise Location", systemImage: "scope")
@@ -158,9 +175,13 @@ struct ChannelForm: View {
 								Slider(value: $positionPrecision, in: 12...15, step: 1) {
 								} minimumValueLabel: {
 									Image(systemName: "plus")
+										.accessibilityHidden(true)
 								} maximumValueLabel: {
 									Image(systemName: "minus")
+										.accessibilityHidden(true)
 								}
+								.accessibilityLabel(String(localized: "Approximate location precision", comment: "VoiceOver label for the approximate location precision slider"))
+								.accessibilityValue(PositionPrecision(rawValue: Int(positionPrecision))?.description ?? "")
 								Text(PositionPrecision(rawValue: Int(positionPrecision))?.description ?? "")
 									.foregroundColor(.gray)
 									.font(.callout)
@@ -170,13 +191,13 @@ struct ChannelForm: View {
 				}
 				Section(header: Text("MQTT")) {
 					Toggle(isOn: $uplink) {
-						Label("Uplink Enabled", systemImage: "arrowshape.up")
+						Label("MQTT Uplink Enabled", systemImage: "arrowshape.up")
 					}
 					.toggleStyle(SwitchToggleStyle(tint: .accentColor))
 					.listRowSeparator(.visible)
 
 					Toggle(isOn: $downlink) {
-						Label("Downlink Enabled", systemImage: "arrowshape.down")
+						Label("MQTT Downlink Enabled", systemImage: "arrowshape.down")
 					}
 					.toggleStyle(SwitchToggleStyle(tint: .accentColor))
 				}
@@ -194,6 +215,14 @@ struct ChannelForm: View {
 			hasChanges = true
 		}
 		.onChange(of: channelKey) {
+			if usesPublicKey {
+				let ceiling = Double(ChannelIdentity.maxPublicKeyPositionPrecision)
+				if preciseLocation {
+					preciseLocation = false
+				} else if positionPrecision > ceiling {
+					positionPrecision = ceiling
+				}
+			}
 			hasChanges = true
 		}
 		.onChange(of: channelKeySize) {
@@ -209,13 +238,13 @@ struct ChannelForm: View {
 		}
 		.onChange(of: preciseLocation) { _, loc in
 			if loc == true {
-				if channelKey == "AQ==" || channelKeySize <= 1 {
+				if usesPublicKey {
 					preciseLocation = false
 				} else {
 					positionPrecision = 32
 				}
 			} else {
-				positionPrecision = 14
+				positionPrecision = Double(ChannelIdentity.maxPublicKeyPositionPrecision)
 			}
 			hasChanges = true
 		}

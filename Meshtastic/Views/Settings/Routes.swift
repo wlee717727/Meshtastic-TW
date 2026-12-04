@@ -14,6 +14,7 @@ struct Routes: View {
 
 	@State private var columnVisibility = NavigationSplitViewVisibility.doubleColumn
 	@Environment(\.modelContext) private var context
+	@Environment(\.horizontalSizeClass) private var horizontalSizeClass
 	@EnvironmentObject var accessoryManager: AccessoryManager
 	@State private var selectedRoute: RouteEntity?
 	@State private var importing = false
@@ -37,13 +38,16 @@ struct Routes: View {
 				Button("Import Route") {
 					importing = true
 				}
+				.hostedWindowOnly()
 				.buttonStyle(.bordered)
 				.buttonBorderShape(.capsule)
 				.controlSize(.large)
 				.padding()
 
-				.alert(isPresented: $isShowingBadFileAlert) {
-					Alert(title: Text("Not a valid route file"), message: Text("Your route file must have both Latitude and Longitude columns and headers."), dismissButton: .default(Text("OK")))
+				.hostedAlert("Not a valid route file", isPresented: $isShowingBadFileAlert) {
+					Button("OK") {}
+				} message: {
+					Text("Your route file must have both Latitude and Longitude columns and headers.")
 				}
 				.fileImporter(
 					isPresented: $importing,
@@ -87,8 +91,16 @@ struct Routes: View {
 										let longitude = longIndex >= 0 ? data[longIndex].trimmingCharacters(in: .whitespaces) : "0"
 										let loc = LocationEntity()
 										context.insert(loc)
-										loc.latitudeI = Int32((Double(latitude) ?? 0) * 1e7)
-										loc.longitudeI = Int32((Double(longitude) ?? 0) * 1e7)
+										// Clamp to valid coordinate ranges (and reject non-finite) before scaling:
+										// a malformed CSV cell (huge value, 1e400 -> inf, or nan) would otherwise
+										// make Int32(Double) trap and crash the import. Clamped × 1e7 stays well
+										// within Int32, so the conversion below can no longer overflow.
+										let latValue = Double(latitude) ?? 0
+										let lonValue = Double(longitude) ?? 0
+										let safeLat = latValue.isFinite ? min(max(latValue, -90), 90) : 0
+										let safeLon = lonValue.isFinite ? min(max(lonValue, -180), 180) : 0
+										loc.latitudeI = Int32(safeLat * 1e7)
+										loc.longitudeI = Int32(safeLon * 1e7)
 										newLocations.append(loc)
 									}
 								}
@@ -275,13 +287,14 @@ struct Routes: View {
 								.stroke(Color(UIColor(hex: UInt32(selectedRoute?.color ?? 0))), style: solid)
 						}
 						.frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
-						.safeAreaInset(edge: .bottom, alignment: UIDevice.current.userInterfaceIdiom == .phone ? .leading : .trailing) {
+						.safeAreaInset(edge: .bottom, alignment: horizontalSizeClass == .regular ? .trailing : .leading) {
 							Button {
 								exportString = routeToCsvFile(locations: selectedRoute?.locations ?? [])
 								isExporting = true
 							} label: {
 								Label("Export", systemImage: "square.and.arrow.down")
 							}
+							.hostedWindowOnly()
 							.glassButtonStyle()
 							.buttonBorderShape(.capsule)
 							.controlSize(.large)
@@ -294,7 +307,7 @@ struct Routes: View {
 					isPresented: $isExporting,
 					document: CsvDocument(emptyCsv: exportString),
 					contentType: .commaSeparatedText,
-					defaultFilename: String("\(selectedRoute?.name ?? "Route") Log"),
+					defaultFilename: CsvDocument.exportFilename("\(selectedRoute?.name ?? "Route") Log"),
 					onCompletion: { result in
 						switch result {
 						case .success:

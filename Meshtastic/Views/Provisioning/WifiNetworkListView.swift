@@ -48,7 +48,7 @@ private struct NetworkRow: View {
 			}
 			.padding(.vertical, 4)
 		}
-		.sheet(isPresented: $showPasswordSheet) {
+		.hostedSheet(isPresented: $showPasswordSheet) {
 			PasswordEntrySheet(
 				ssid: network.essid,
 				onSubmit: { password in
@@ -57,6 +57,7 @@ private struct NetworkRow: View {
 				},
 				onCancel: { showPasswordSheet = false }
 			)
+			.trackScreen(.wifiPassword)
 			.presentationDetents([.medium])
 			.presentationBackground(.regularMaterial)
 			#if !targetEnvironment(macCatalyst)
@@ -79,7 +80,7 @@ struct PasswordEntrySheet: View {
 	@FocusState private var passwordFocused: Bool
 
 	var body: some View {
-		NavigationStack {
+		SheetNavigationStack {
 			Form {
 				Section {
 					LabeledContent("Network") {
@@ -100,7 +101,10 @@ struct PasswordEntrySheet: View {
 			.navigationBarTitleDisplayMode(.inline)
 			.toolbar {
 				ToolbarItem(placement: .cancellationAction) {
-					Button("Cancel", action: onCancel)
+					Button(action: onCancel) {
+						Image(systemName: "xmark")
+					}
+					.accessibilityLabel(String(localized: "Cancel", comment: "VoiceOver: dismiss the Wi-Fi password entry sheet"))
 				}
 				ToolbarItem(placement: .confirmationAction) {
 					Button("Join") {
@@ -152,7 +156,7 @@ struct WifiNetworkListView: View {
 		}
 		.listStyle(.insetGrouped)
 		// Hidden-network sheet — uses a custom binding to capture SSID + password together.
-		.sheet(isPresented: $showOtherSheet) {
+		.hostedSheet(isPresented: $showOtherSheet) {
 			HiddenNetworkSheet(
 				onSubmit: { ssid, password in
 					showOtherSheet = false
@@ -160,6 +164,7 @@ struct WifiNetworkListView: View {
 				},
 				onCancel: { showOtherSheet = false }
 			)
+			.trackScreen(.hiddenWiFiNetwork)
 			.presentationDetents([.medium])
 			.presentationBackground(.regularMaterial)
 			#if !targetEnvironment(macCatalyst)
@@ -181,7 +186,7 @@ private struct HiddenNetworkSheet: View {
 	@FocusState private var ssidFocused: Bool
 
 	var body: some View {
-		NavigationStack {
+		SheetNavigationStack {
 			Form {
 				Section {
 					LabeledContent("Network Name") {
@@ -204,7 +209,10 @@ private struct HiddenNetworkSheet: View {
 			.navigationBarTitleDisplayMode(.inline)
 			.toolbar {
 				ToolbarItem(placement: .cancellationAction) {
-					Button("Cancel", action: onCancel)
+					Button(action: onCancel) {
+						Image(systemName: "xmark")
+					}
+					.accessibilityLabel(String(localized: "Cancel", comment: "VoiceOver: dismiss the hidden Wi-Fi network entry sheet"))
 				}
 				ToolbarItem(placement: .confirmationAction) {
 					Button("Join") {

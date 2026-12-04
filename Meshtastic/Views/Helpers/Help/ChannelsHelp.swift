@@ -8,22 +8,33 @@
 import SwiftUI
 
 struct ChannelsHelp: View {
-	@Environment(\.dismiss) private var dismiss
-
 	var body: some View {
-		NavigationStack {
+		SheetNavigationStack {
 			List {
 				Section {
 					HelpItem(
 						symbol: AnyView(
-							CircleText(text: String(0), color: .accentColor)
+							CircleText(text: String(0), color: .accentFill)
 								.brightness(0.2)
 						),
 						title: String(localized: "Primary Channel"),
-						subtitle: String(localized: "A channel index of 0 indicates the primary channel where broadcast packets are sent. Location data is broadcast from the first channel where it is enabled with firmware 2.7 forward.")
+						subtitle: String(localized: "A channel index of 0 indicates the primary channel where broadcast packets are sent. On firmware 2.6.10 and later, location data is broadcast from the first channel where it is enabled.")
 					)
 				} header: {
 					Text("Channel Index")
+				}
+				Section {
+					HelpItem(
+						symbol: AnyView(
+							Image(systemName: "location.fill")
+								.font(.title3)
+								.foregroundColor(.green)
+						),
+						title: String(localized: "Location Sharing"),
+						subtitle: String(localized: "Marks the channel currently used for position broadcasts.")
+					)
+				} header: {
+					Text("Channel Icons")
 				}
 				Section {
 					HelpItem(
@@ -69,30 +80,14 @@ struct ChannelsHelp: View {
 			}
 			.navigationTitle("Channels Help")
 			.navigationBarTitleDisplayMode(.inline)
+			.sheetCloseButton()
 		}
-
-		#if targetEnvironment(macCatalyst)
-		.overlay(alignment: .topLeading) {
-			Button {
-				dismiss()
-			} label: {
-				Image(systemName: "xmark.circle.fill")
-					.font(.system(size: 34))
-					.symbolRenderingMode(.palette)
-					.foregroundStyle(.white, Color(.systemGray3))
-			}
-			.buttonStyle(.plain)
-			.padding(.top, 12)
-			.padding(.leading, 14)
-		}
-		#endif
 		.presentationDetents([.large])
 		.presentationContentInteraction(.scrolls)
 		#if !targetEnvironment(macCatalyst)
 		.presentationDragIndicator(.visible)
 		#endif
 		.presentationBackgroundInteraction(.enabled(upThrough: .large))
-
 
 	}
 }

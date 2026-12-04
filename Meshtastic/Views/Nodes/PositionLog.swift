@@ -12,11 +12,11 @@ struct PositionLog: View {
 
 	@Environment(\.modelContext) private var context
 	@EnvironmentObject var accessoryManager: AccessoryManager
-	@Environment(\.verticalSizeClass) var verticalSizeClass: UserInterfaceSizeClass?
-	@Environment(\.horizontalSizeClass) var horizontalSizeClass: UserInterfaceSizeClass?
-	var useGrid: Bool {
-		let result = (verticalSizeClass == .regular || verticalSizeClass == .compact) && horizontalSizeClass == .compact
-		return result
+	@Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+	/// Table on iPhone shows only its first column, even in a regular size class.
+	private var showsWideTable: Bool {
+		horizontalSizeClass == .regular && UIDevice.current.userInterfaceIdiom != .phone
 	}
 	@State var isExporting = false
 	@State var exportString = ""
@@ -29,8 +29,7 @@ struct PositionLog: View {
 	var body: some View {
 		VStack {
 			if totalPositionCount > 0 {
-				if UIDevice.current.userInterfaceIdiom == .pad && !useGrid || UIDevice.current.userInterfaceIdiom == .mac {
-					// Add a table for mac and ipad
+				if showsWideTable {
 					Table(positions, sortOrder: $sortOrder) {
 						TableColumn("Latitude") { position in
 							Text(String(format: "%.5f", position.latitude ?? 0))
@@ -130,7 +129,7 @@ struct PositionLog: View {
 					.controlSize(.large)
 					.padding(.bottom)
 					.padding(.leading)
-					.confirmationDialog(
+					.hostedConfirmation(
 						"Are you sure?",
 						isPresented: $isPresentingClearLogConfirm,
 						titleVisibility: .visible
@@ -153,6 +152,7 @@ struct PositionLog: View {
 					} label: {
 						Label("Save", systemImage: "square.and.arrow.down")
 					}
+					.hostedWindowOnly()
 					.buttonStyle(.bordered)
 					.buttonBorderShape(.capsule)
 					.controlSize(.large)
@@ -163,7 +163,7 @@ struct PositionLog: View {
 					isPresented: $isExporting,
 					document: CsvDocument(emptyCsv: exportString),
 					contentType: .commaSeparatedText,
-					defaultFilename: String("\(node.user?.longName ?? "Node") Position Log \(Date.now.exportTimestamp)"),
+					defaultFilename: CsvDocument.exportFilename("\(node.user?.longName ?? "Node") Position Log \(Date.now.exportTimestamp)"),
 					onCompletion: { result in
 						switch result {
 						case .success:

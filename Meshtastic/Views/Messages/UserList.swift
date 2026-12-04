@@ -17,17 +17,17 @@ struct UserList: View {
 	@State private var editingFilters = false
 	@State private var showingHelp = false
 	@State private var showingTrustConfirm: Bool = false
-	@ObservedObject private var filters: NodeFilterParameters = .shared
+	@EnvironmentObject private var filters: NodeFilterParameters
 	@Binding var node: NodeInfoEntity?
 	@Binding var userSelection: UserEntity?
 
 	var body: some View {
 		VStack {
 			FilteredUserList(withFilters: filters, node: $node, userSelection: $userSelection)
-			.sheet(isPresented: $editingFilters) {
-				NodeListFilter(filterTitle: "Contact Filters", filters: filters)
+			.hostedSheet(isPresented: $editingFilters) {
+				NodeListFilter(filterTitle: "Contact Filters", showsEncryptedFilter: false, filters: filters)
 			}
-			.sheet(isPresented: $showingHelp) {
+			.hostedSheet(isPresented: $showingHelp) {
 				DirectMessagesHelp()
 			}
 			.safeAreaInset(edge: .bottom, alignment: .leading) {
@@ -43,6 +43,7 @@ struct UserList: View {
 					.tint(Color(UIColor.secondarySystemBackground))
 					.foregroundColor(.accentColor)
 					.buttonStyle(.borderedProminent)
+					.accessibilityLabel(showingHelp ? String(localized: "Hide help", comment: "VoiceOver label for the help toggle button when help is showing") : String(localized: "Show help", comment: "VoiceOver label for the help toggle button when help is hidden"))
 					Spacer()
 					if filters.isFiltering {
 						Button(action: {
@@ -56,8 +57,8 @@ struct UserList: View {
 						.tint(Color(UIColor.secondarySystemBackground))
 						.foregroundColor(.accentColor)
 						.buttonStyle(.borderedProminent)
-						.accessibilityLabel("Reset contact filters")
-						.accessibilityHint("Clears all active contact filters.")
+						.accessibilityLabel(String(localized: "Reset contact filters", comment: "VoiceOver label for the reset contact filters button"))
+						.accessibilityHint(String(localized: "Clears all active contact filters.", comment: "VoiceOver hint for the reset contact filters button"))
 					}
 					Button(action: {
 						withAnimation {
@@ -70,6 +71,7 @@ struct UserList: View {
 					.tint(Color(UIColor.secondarySystemBackground))
 					.foregroundColor(.accentColor)
 					.buttonStyle(.borderedProminent)
+					.accessibilityLabel(editingFilters ? String(localized: "Hide contact filters", comment: "VoiceOver label for the contact filter toggle button when filters are showing") : String(localized: "Show contact filters", comment: "VoiceOver label for the contact filter toggle button when filters are hidden"))
 				}
 				.controlSize(.regular)
 				.padding(5)
@@ -77,7 +79,7 @@ struct UserList: View {
 			.padding(.bottom, 5)
 			.searchable(text: $filters.searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "Find a contact")
 			.autocorrectionDisabled(true)
-			.scrollDismissesKeyboard(.immediately)
+			.dismissesKeyboardOnScroll()
 		}
 	}
 }
@@ -113,7 +115,7 @@ private struct FilteredUserList: View {
 			distanceBounds: filters.distanceFilter ? distanceBounds : nil,
 			context: context
 		)
-		return allUsers.filter {
+		let filtered = allUsers.filter {
 			filters.matches(
 				user: $0,
 				normalizedSearchText: searchText,
@@ -122,15 +124,33 @@ private struct FilteredUserList: View {
 				lookup: filterLookup
 			)
 		}
+		// The query breaks ties by the broadcast long name; with display names set, break them by
+		// the name each row shows instead.
+		guard NodeDisplayNameStore.hasDisplayNames else { return filtered }
+		return filtered.sorted { lhs, rhs in
+			let lhsLastMessage = lhs.lastMessage ?? .distantPast
+			let rhsLastMessage = rhs.lastMessage ?? .distantPast
+			if lhsLastMessage != rhsLastMessage {
+				return lhsLastMessage > rhsLastMessage
+			}
+			return lhs.displayLongName.localizedStandardCompare(rhs.displayLongName) == .orderedAscending
+		}
 	}
 
 	var body: some View {
 		let localeDateFormat = DateFormatter.dateFormat(fromTemplate: "yyMMdd", options: 0, locale: Locale.current)
 		let dateFormatString = (localeDateFormat ?? "MM/dd/YY")
 		let activeDeviceNum = Int64(accessoryManager.activeDeviceNum ?? 0)
+		let containerGeneration = PersistenceController.shared.containerGeneration
 		let visibleUsers = users.filter { $0.num != activeDeviceNum }
-		let summaryUsers = visibleUsers.filter { $0.lastMessage != nil }
-		let summaryRefreshKey = directMessageSummaryRefreshKey(for: summaryUsers)
+		let summaryUsers = allUsers.filter { $0.num != activeDeviceNum && $0.lastMessage != nil }
+		let summaryUserNums = Set(summaryUsers.map(\.num))
+		let summaryRefreshID = DirectMessageSummaryRefreshID(
+			usersKey: directMessageSummaryRefreshKey(for: summaryUsers),
+			unreadCount: appState.unreadDirectMessages,
+			activeDeviceNum: activeDeviceNum,
+			containerGeneration: containerGeneration
+		)
 		let currentDay = Calendar.current.dateComponents([.day], from: Date()).day ?? 0
 
 		List(visibleUsers, selection: $userSelection) { user in
@@ -145,15 +165,30 @@ private struct FilteredUserList: View {
 			)
 		}
 		.listStyle(.plain)
+		.hostedConfirmation(
+			"This conversation will be deleted.",
+			isPresented: $isPresentingDeleteUserMessagesConfirm,
+			titleVisibility: .visible
+		) {
+			Button(role: .destructive) {
+				Task {
+					if let userToDelete = userToDeleteMessages {
+						await MeshPackets.shared.deleteUserMessages(userNum: userToDelete.num)
+						await MainActor.run {
+							userToDeleteMessages = nil
+						}
+					}
+				}
+			} label: {
+				Text("Delete")
+			}
+		}
 		.navigationTitle(String.localizedStringWithFormat("Contacts (%@)".localized, String(visibleUsers.count)))
-		.onAppear {
-			refreshDirectMessageSummaries(for: summaryUsers)
-		}
-		.onChange(of: summaryRefreshKey) {
-			refreshDirectMessageSummaries(for: summaryUsers)
-		}
-		.onChange(of: appState.unreadDirectMessages) {
-			refreshDirectMessageSummaries(for: summaryUsers)
+		.task(id: summaryRefreshID) {
+			await refreshDirectMessageSummaries(
+				for: summaryUserNums,
+				containerGeneration: containerGeneration
+			)
 		}
 	}
 
@@ -168,84 +203,34 @@ private struct FilteredUserList: View {
 		return key
 	}
 
-	private func refreshDirectMessageSummaries(for users: [UserEntity]) {
-		let userNums = Set(users.map(\.num))
+	@MainActor
+	private func refreshDirectMessageSummaries(
+		for userNums: Set<Int64>,
+		containerGeneration: Int
+	) async {
+		guard containerGeneration == PersistenceController.shared.containerGeneration else { return }
 		guard !userNums.isEmpty else {
 			directMessageSummaries = [:]
 			return
 		}
 
 		do {
-			let detectionSensorPortNum: Int32 = 10
-			let descriptor = FetchDescriptor<MessageEntity>(
-				predicate: #Predicate<MessageEntity> {
-					$0.toUser != nil
-					&& $0.isEmoji == false && $0.admin == false && $0.portNum != detectionSensorPortNum
-				},
-				sortBy: [
-					SortDescriptor(\MessageEntity.messageTimestamp, order: .reverse),
-					SortDescriptor(\MessageEntity.messageId, order: .reverse)
-				]
-			)
-			let messages = try context.fetch(descriptor)
-			var accumulators = [Int64: DirectMessageSummaryAccumulator](minimumCapacity: userNums.count)
-			for message in messages {
-				let fromNum = message.fromUser?.num
-				record(message, peerNum: fromNum, userNums: userNums, accumulators: &accumulators)
-				let toNum = message.toUser?.num
-				if toNum != fromNum {
-					record(message, peerNum: toNum, userNums: userNums, accumulators: &accumulators)
-				}
-			}
-			directMessageSummaries = accumulators.compactMapValues(\.summary)
+			// Coalesce a burst of refresh triggers; a newer one cancels this task during the wait.
+			try await Task.sleep(for: .milliseconds(100))
+			guard containerGeneration == PersistenceController.shared.containerGeneration else { return }
+			let currentContainer = PersistenceController.shared.container
+			guard context.container === currentContainer else { return }
+			// Built per refresh: it costs little next to the fetch, and nothing has to track the
+			// container it was made for.
+			let actor = DirectMessageSummaryActor(modelContainer: currentContainer)
+			let summaries = try await actor.summaries(for: userNums)
+			guard !Task.isCancelled,
+				  containerGeneration == PersistenceController.shared.containerGeneration else { return }
+			directMessageSummaries = summaries
+		} catch is CancellationError {
+			return
 		} catch {
 			Logger.data.error("Failed to load direct message summaries: \(error.localizedDescription, privacy: .public)")
-		}
-	}
-
-	private func record(
-		_ message: MessageEntity,
-		peerNum: Int64?,
-		userNums: Set<Int64>,
-		accumulators: inout [Int64: DirectMessageSummaryAccumulator]
-	) {
-		guard let peerNum, userNums.contains(peerNum) else { return }
-		accumulators[peerNum, default: DirectMessageSummaryAccumulator()].record(message)
-	}
-}
-
-private struct DirectMessageSummary: Equatable {
-	let messageId: Int64
-	let timestamp: Int32
-	let payload: String
-	let unreadCount: Int
-}
-
-private struct DirectMessageSummaryAccumulator {
-	private var latestMessageId: Int64 = Int64.min
-	private var latestTimestamp: Int32 = Int32.min
-	private var latestPayload: String = " "
-	private var unreadCount = 0
-
-	var summary: DirectMessageSummary? {
-		guard latestMessageId != Int64.min else { return nil }
-		return DirectMessageSummary(
-			messageId: latestMessageId,
-			timestamp: latestTimestamp,
-			payload: latestPayload,
-			unreadCount: unreadCount
-		)
-	}
-
-	mutating func record(_ message: MessageEntity) {
-		if !message.read {
-			unreadCount += 1
-		}
-		if message.messageTimestamp > latestTimestamp
-			|| (message.messageTimestamp == latestTimestamp && message.messageId > latestMessageId) {
-			latestMessageId = message.messageId
-			latestTimestamp = message.messageTimestamp
-			latestPayload = message.messagePayload ?? " "
 		}
 	}
 }
@@ -263,7 +248,8 @@ private struct DirectMessageUserRow: View {
 	@Binding var userToDeleteMessages: UserEntity?
 
 	private var hasMessages: Bool { summary != nil }
-	private var hasUnreadMessages: Bool { (summary?.unreadCount ?? 0) > 0 }
+	private var unreadCount: Int { summary?.unreadCount ?? 0 }
+	private var hasUnreadMessages: Bool { unreadCount > 0 }
 
 	var body: some View {
 		NavigationLink(value: user) {
@@ -274,6 +260,8 @@ private struct DirectMessageUserRow: View {
 					.foregroundColor(.accentColor)
 					.brightness(0.2)
 			}
+			.accessibilityHidden(!hasUnreadMessages)
+			.accessibilityLabel(String(localized: "\(unreadCount) unread", comment: "VoiceOver: number of unread direct messages from this contact"))
 
 			CircleText(text: user.shortName ?? "?", color: Color(UIColor(hex: UInt32(user.num))))
 
@@ -283,21 +271,25 @@ private struct DirectMessageUserRow: View {
 						if !user.keyMatch {
 							Image(systemName: "key.slash")
 								.foregroundColor(.red)
+								.accessibilityLabel(String(localized: "Encryption key mismatch", comment: "VoiceOver label for a contact whose public key no longer matches"))
 						} else {
 							Image(systemName: "lock.fill")
 								.foregroundColor(.green)
+								.accessibilityLabel(String(localized: "Encrypted", comment: "VoiceOver label for an encrypted contact"))
 						}
 					} else {
 						Image(systemName: "lock.open.fill")
 							.foregroundColor(.yellow)
+							.accessibilityLabel(String(localized: "Not encrypted", comment: "VoiceOver label for an unencrypted contact"))
 					}
-					Text(user.longName ?? "Unknown".localized)
+					Text(user.displayLongName)
 						.font(.headline)
 						.allowsTightening(true)
 					Spacer()
 					if user.userNode?.favorite ?? false {
 						Image(systemName: "star.fill")
 							.foregroundColor(.yellow)
+							.accessibilityLabel(String(localized: "Favorite", comment: "VoiceOver label for a favorited contact"))
 					}
 					if let summary {
 						messageTimeText(summary)
@@ -306,14 +298,15 @@ private struct DirectMessageUserRow: View {
 
 				if let summary {
 					HStack(alignment: .top) {
-						Text(LocalizedStringKey(summary.payload))
+						MessagePreviewText(summary.payload)
 							.font(.footnote)
 							.foregroundColor(.onSurfaceVariant)
 					}
 				}
 			}
 		}
-		.frame(height: 62)
+		.accessibilityElement(children: .combine)
+		.frame(minHeight: 62)
 		.alignmentGuide(.listRowSeparatorLeading) {
 			$0[.leading]
 		}
@@ -358,21 +351,6 @@ private struct DirectMessageUserRow: View {
 				} label: {
 					Label("Delete Messages", systemImage: "trash")
 				}
-			}
-		}
-		.confirmationDialog(
-			"This conversation will be deleted.",
-			isPresented: $isPresentingDeleteUserMessagesConfirm,
-			titleVisibility: .visible
-		) {
-			Button(role: .destructive) {
-				Task {
-					if let userToDelete = userToDeleteMessages {
-						await MeshPackets.shared.deleteUserMessages(user: userToDelete)
-					}
-				}
-			} label: {
-				Text("Delete")
 			}
 		}
 	}
@@ -449,7 +427,7 @@ fileprivate extension NodeFilterParameters {
 	) -> Bool {
 		// Search text
 		if !normalizedSearchText.isEmpty {
-			let matchesSearch = [user.userId, user.numString, user.hwModel, user.hwDisplayName, user.longName, user.shortName]
+			let matchesSearch = [user.userId, user.numString, user.hwModel, user.hwDisplayName, user.longName, user.localLongName, user.shortName]
 				.compactMap { $0?.lowercased() }
 				.contains { $0.contains(normalizedSearchText) }
 			if !matchesSearch { return false }
@@ -482,6 +460,7 @@ fileprivate extension NodeFilterParameters {
 			}
 			if lastHeard < onlineThreshold { return false }
 		}
+		if hidesUnheardOnCurrentLora && user.userNode?.isUnheardOnCurrentLora == true { return false }
 		// Favorites
 		if isFavorite {
 			if user.userNode?.favorite != true { return false }
@@ -492,16 +471,12 @@ fileprivate extension NodeFilterParameters {
 				return false
 			}
 		}
-		// Unmessagable filter
-		if user.unmessagable {
-			if user.lastMessage == nil { return false }
-		}
+		// Contacts we cannot direct message: the node says it is unmessagable, or we hold no public
+		// key and the radio would refuse to send. Keep any that already have a thread so existing
+		// conversations stay reachable.
+		if !user.showsDirectMessageAction { return false }
 		// Ignored
 		if user.userNode?.ignored == true { return false }
-		// Encrypted
-		if isPkiEncrypted {
-			if !user.pkiEncrypted { return false }
-		}
 		// Connected node
 		if user.numString == String(UserDefaults.preferredPeripheralNum) { return false }
 		return true

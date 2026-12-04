@@ -34,6 +34,8 @@ struct NodeMapSwiftUI: View {
 	private let visiblePositionLimit = 1_000
 
 	@Environment(\.modelContext) private var context
+	@Environment(\.horizontalSizeClass) private var horizontalSizeClass
+	@Environment(\.displayScale) private var displayScale
 	@EnvironmentObject var accessoryManager: AccessoryManager
 	/// Parameters
 	@Bindable var node: NodeInfoEntity
@@ -64,7 +66,9 @@ struct NodeMapSwiftUI: View {
 	@State private var mapRegion = MKCoordinateRegion.init()
 
 	var body: some View {
-		if node.modelContext != nil {
+		// isDeleted too: a deleted-but-unsaved node keeps its modelContext until the save
+		// completes, and reading its persisted properties in that window traps.
+		if node.modelContext != nil && !node.isDeleted {
 			Group {
 				if totalPositionCount > 0 {
 					mapWithNavigation
@@ -104,11 +108,12 @@ struct NodeMapSwiftUI: View {
 			.overlay(alignment: .bottom) {
 				altitudeView
 			}
-			.sheet(isPresented: $isEditingSettings) {
+			.hostedSheet(isPresented: $isEditingSettings) {
 				MapSettingsForm(traffic: $showTraffic, pointsOfInterest: $showPointsOfInterest, mapLayer: $selectedMapLayer, meshMap: $isMeshMap, enabledOverlayConfigs: $enabledOverlayConfigs)
 			}
-			.sheet(isPresented: $isShowingLegend) {
+			.hostedSheet(isPresented: $isShowingLegend) {
 				MapLegend(isMeshMap: false)
+					.trackScreen(.mapLegend)
 					.presentationDetents([.medium, .large])
 					.presentationContentInteraction(.scrolls)
 					#if !targetEnvironment(macCatalyst)
@@ -128,7 +133,7 @@ struct NodeMapSwiftUI: View {
 			.onChange(of: showConvexHull) {
 				refreshPositions()
 			}
-			.safeAreaInset(edge: .bottom, alignment: .trailing) {
+			.overlay(alignment: .bottomTrailing) {
 				controlButtons
 			}
 			.onDisappear {
@@ -145,7 +150,7 @@ struct NodeMapSwiftUI: View {
 	private var baseMap: some View {
 		NodeMapContentEquatableWrapper(signature: mapContentSignature) {
 			Map(position: $position, bounds: MapCameraBounds(minimumDistance: 0, maximumDistance: .infinity), scope: mapScope) {
-				NodeMapContent(node: node, positions: positions)
+				NodeMapContent(node: node, positions: positions, displayScale: displayScale)
 			}
 		}
 		.mapScope(mapScope)
@@ -170,9 +175,11 @@ struct NodeMapSwiftUI: View {
 		Group {
 			if scene != nil && isLookingAround {
 				LookAroundPreview(initialScene: scene)
-					.frame(height: UIDevice.current.userInterfaceIdiom == .phone ? 250 : 400)
+					.frame(height: horizontalSizeClass == .regular ? 400 : 250)
 					.clipShape(RoundedRectangle(cornerRadius: 12))
-					.padding(.horizontal, 20)
+					.padding(.leading, 20)
+					// Clear of the control bar on the trailing side.
+					.padding(.trailing, 72)
 			}
 		}
 	}
@@ -181,15 +188,17 @@ struct NodeMapSwiftUI: View {
 		Group {
 			if !isLookingAround && isShowingAltitude {
 				PositionAltitudeChart(node: node)
-					.frame(height: UIDevice.current.userInterfaceIdiom == .phone ? 250 : 400)
+					.frame(height: horizontalSizeClass == .regular ? 400 : 250)
 					.clipShape(RoundedRectangle(cornerRadius: 12))
-					.padding(.horizontal, 20)
+					.padding(.leading, 20)
+					// Clear of the control bar on the trailing side.
+					.padding(.trailing, 72)
 			}
 		}
 	}
 
 	private var controlButtons: some View {
-		HStack {
+		MapControlBar {
 			Button(action: {
 				withAnimation {
 					isShowingLegend = !isShowingLegend
@@ -199,7 +208,6 @@ struct NodeMapSwiftUI: View {
 			}
 			.accessibilityLabel(isShowingLegend ? Text("Hide legend") : Text("Show legend"))
 			.accessibilityHint(Text("Toggles the map legend"))
-			.glassButtonStyle()
 
 			Button(action: {
 				withAnimation {
@@ -208,7 +216,7 @@ struct NodeMapSwiftUI: View {
 			}) {
 				Image(systemName: isEditingSettings ? "info.circle.fill" : "info.circle")
 			}
-			.glassButtonStyle()
+			.accessibilityLabel(isEditingSettings ? Text("Hide map settings") : Text("Show map settings"))
 
 			if scene != nil {
 				Button(action: {
@@ -219,7 +227,7 @@ struct NodeMapSwiftUI: View {
 				}) {
 					Image(systemName: isLookingAround ? "binoculars.fill" : "binoculars")
 				}
-				.glassButtonStyle()
+				.accessibilityLabel(isLookingAround ? Text("Exit look around") : Text("Look around"))
 			}
 
 			if totalPositionCount > 1 {
@@ -231,11 +239,11 @@ struct NodeMapSwiftUI: View {
 				}) {
 					Image(systemName: isShowingAltitude ? "mountain.2.fill" : "mountain.2")
 				}
-				.glassButtonStyle()
+				.accessibilityLabel(isShowingAltitude ? Text("Hide altitude chart") : Text("Show altitude chart"))
 			}
 		}
-		.controlSize(.regular)
-		.padding(5)
+		.padding(.trailing, 12)
+		.padding(.bottom, 12)
 	}
 
 	private func updateMapStyle(for layer: MapLayer) {

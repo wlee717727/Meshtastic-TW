@@ -2,13 +2,21 @@
 
 import SwiftUI
 import OSLog
-#if !targetEnvironment(macCatalyst)
+#if !targetEnvironment(macCatalyst) && !os(visionOS)
 import Translation
 #endif
 
 struct DocBrowserView: View {
 
-	@State private var searchText = ""
+	@State private var searchText: String
+
+	/// Opens with the browser already filtered. Settings search passes the query the
+	/// user typed, so a documentation result lands on the pages that matched rather
+	/// than at the top of the contents.
+	init(initialSearch: String = "") {
+		_searchText = State(initialValue: initialSearch)
+	}
+
 	/// Collapsible section state — User Guide expanded by default, Developer Guide collapsed.
 	@State private var expandedSections: Set<DocSection> = [.user]
 	@State private var translatedLabels: [String: String] = [:]
@@ -43,7 +51,7 @@ struct DocBrowserView: View {
 	}
 
 	private var translatedNavigationTitle: String {
-		translatedLabels["navTitle"] ?? "Help & Docs"
+		translatedLabels["navTitle"] ?? "Help & Documentation"
 	}
 
 	private var translatedSearchPrompt: String {
@@ -225,7 +233,7 @@ struct DocBrowserView: View {
 				pageLabel(page)
 			}
 			.accessibilityLabel(translatedPageTitle(page))
-			.accessibilityHint("Opens \(translatedPageTitle(page)) documentation")
+			.accessibilityHint(String(localized: "Opens \(translatedPageTitle(page)) documentation", comment: "VoiceOver hint for a documentation page link"))
 		}
 	}
 
@@ -253,8 +261,8 @@ struct DocBrowserView: View {
 		.disabled(!searchText.isEmpty)
 		.textCase(nil)
 		.accessibilityLabel(translatedSectionName(section))
-		.accessibilityValue(expansion.wrappedValue ? "Expanded" : "Collapsed")
-		.accessibilityHint(expansion.wrappedValue ? "Double tap to collapse" : "Double tap to expand")
+		.accessibilityValue(expansion.wrappedValue ? String(localized: "Expanded", comment: "VoiceOver value for an expanded section") : String(localized: "Collapsed", comment: "VoiceOver value for a collapsed section"))
+		.accessibilityHint(expansion.wrappedValue ? String(localized: "Double tap to collapse", comment: "VoiceOver hint to collapse a section") : String(localized: "Double tap to expand", comment: "VoiceOver hint to expand a section"))
 	}
 
 	@ViewBuilder
@@ -288,7 +296,7 @@ struct DocBrowserView: View {
 
 			// All candidate keys
 			var allKeys: [(key: String, source: String)] = [
-				("navTitle", "Help & Docs"),
+				("navTitle", "Help & Documentation"),
 				("searchPrompt", "Search docs")
 			]
 			for section in DocSection.allCases {
@@ -370,6 +378,7 @@ struct DocBrowserView: View {
 			} else {
 				Button("Download") { downloadingLanguage = languageCode }
 					.buttonStyle(.borderedProminent)
+					.tint(.accentFill)
 			}
 		}
 		.padding(.horizontal)
@@ -393,7 +402,7 @@ private struct LanguagePackDownloadModifier: ViewModifier {
 	let onDownloaded: () -> Void
 
 	func body(content: Content) -> some View {
-		#if !targetEnvironment(macCatalyst)
+		#if !targetEnvironment(macCatalyst) && !os(visionOS)
 		if #available(iOS 26, *) {
 			content.translationTask(
 				downloadingLanguage.map {

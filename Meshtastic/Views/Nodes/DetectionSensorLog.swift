@@ -13,6 +13,12 @@ import OSLog
 
 struct DetectionSensorLog: View {
 	@Environment(\.modelContext) private var context
+	@Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+	/// Table on iPhone shows only its first column, even in a regular size class.
+	private var showsWideTable: Bool {
+		horizontalSizeClass == .regular && UIDevice.current.userInterfaceIdiom != .phone
+	}
 	@EnvironmentObject var accessoryManager: AccessoryManager
 	@State private var isPresentingClearLogConfirm: Bool = false
 	@State var isExporting = false
@@ -37,8 +43,8 @@ struct DetectionSensorLog: View {
 									y: .value("y", 1)
 								)
 							}
-							.accessibilityLabel("Bar Series")
-							.accessibilityValue("X: \(point.timestamp), Y: \(1)")
+							.accessibilityLabel(String(localized: "Detection event at \(point.timestamp.formatted(date: .abbreviated, time: .shortened))", comment: "VoiceOver label for a detection-event bar on the detection sensor chart. %@ is the timestamp."))
+							.accessibilityValue(String(localized: "Detected", comment: "VoiceOver value spoken for a detection-event bar on the detection sensor chart."))
 							.interpolationMethod(.cardinal)
 							.foregroundStyle(
 								.linearGradient(
@@ -55,14 +61,13 @@ struct DetectionSensorLog: View {
 					})
 					.chartXAxis(.automatic)
 					.chartForegroundStyleScale([
-						"Detection events": .green
+						"Detection events".localized: .green
 					])
 					.chartLegend(position: .automatic, alignment: .bottom)
 				}
 				.frame(minHeight: 250)
 			}
-			if UIDevice.current.userInterfaceIdiom == .pad || UIDevice.current.userInterfaceIdiom == .mac {
-				// Add a table for mac and ipad
+			if showsWideTable {
 				Table(detections) {
 					TableColumn("Detection event") { d in
 						Text(d.messagePayload ?? "Detected")
@@ -115,6 +120,7 @@ struct DetectionSensorLog: View {
 			} label: {
 				Label("Save", systemImage: "square.and.arrow.down")
 			}
+			.hostedWindowOnly()
 			.buttonStyle(.bordered)
 			.buttonBorderShape(.capsule)
 			.controlSize(.large)
@@ -132,7 +138,7 @@ struct DetectionSensorLog: View {
 			isPresented: $isExporting,
 			document: CsvDocument(emptyCsv: exportString),
 			contentType: .commaSeparatedText,
-			defaultFilename: String("\(node.user?.longName ?? "Node") \("Detection Sensor Log".localized) \(Date.now.exportTimestamp)"),
+			defaultFilename: CsvDocument.exportFilename("\(node.user?.longName ?? "Node") \("Detection Sensor Log".localized) \(Date.now.exportTimestamp)"),
 			onCompletion: { result in
 				switch result {
 				case .success:

@@ -33,10 +33,11 @@ struct MapDataFiles: View {
 					}
 					.frame(maxWidth: .infinity)
 					.padding()
-					.background(Color.accentColor)
+					.background(Color.accentFill)
 					.foregroundColor(.white)
 					.cornerRadius(10)
 				}
+				.hostedWindowOnly()
 				.disabled(isProcessing)
 				.padding(.horizontal)
 
@@ -78,17 +79,17 @@ struct MapDataFiles: View {
 			allowedContentTypes: [
 				UTType.json,
 				UTType(filenameExtension: "geojson") ?? UTType.json
-			],
+			] + KMLFileTypes.contentTypes,
 			allowsMultipleSelection: false
 		) { result in
 			handleFileSelection(result)
 		}
-		.alert("Upload Error", isPresented: $showError) {
+		.hostedAlert("Upload Error", isPresented: $showError) {
 			Button("Ok") { }
 		} message: {
 			Text(errorMessage)
 		}
-		.alert("Upload Success", isPresented: $showSuccess) {
+		.hostedAlert("Upload Success", isPresented: $showSuccess) {
 			Button("Ok") { }
 		} message: {
 			Text(successMessage)
@@ -134,7 +135,7 @@ struct MapDataFiles: View {
 				}
 			}
 		} catch {
-			errorMessage = "Failed to access file: \(error.localizedDescription)".localized
+			errorMessage = String(localized: "Failed to access file: \(error.localizedDescription)")
 			showError = true
 		}
 	}
@@ -154,7 +155,7 @@ struct MapDataFiles: View {
 				try await mapDataManager.deleteFile(file)
 			} catch {
 				await MainActor.run {
-					errorMessage = "Failed to delete file: \(error.localizedDescription)".localized
+					errorMessage = String(localized: "Failed to delete file: \(error.localizedDescription)")
 					showError = true
 				}
 			}
@@ -197,6 +198,15 @@ struct MapDataFileRow: View {
 						.padding(.vertical, 2)
 						.background(Color.secondary.opacity(0.2))
 						.cornerRadius(4)
+					if file.source == .sitePlanner {
+						Text("Site Planner")
+							.font(.caption2)
+							.fixedSize()
+							.padding(.horizontal, 8)
+							.padding(.vertical, 2)
+							.background(Color.accentColor.opacity(0.2))
+							.cornerRadius(4)
+					}
 					Text("\(file.overlayCount) features")
 						.font(.caption2)
 						.foregroundColor(.secondary)

@@ -12,6 +12,9 @@ struct NodeMapContent: MapContent {
 
 	@Bindable var node: NodeInfoEntity
 	let positions: [PositionEntity]
+	/// Pixel scale for the prerendered history markers, from the view's environment: this is
+	/// evaluated during map content construction, where `UITraitCollection.current` is undefined.
+	let displayScale: CGFloat
 	/// Map State User Defaults
 	@AppStorage("meshMapShowNodeHistory") private var showNodeHistory = false
 	@AppStorage("meshMapShowRouteLines") private var showRouteLines = false
@@ -54,7 +57,7 @@ struct NodeMapContent: MapContent {
 		ForEach(positionArray, id: \.id) { position in
 			let headingDegrees = Angle.degrees(Double(position.heading))
 			/// Reduced Precision Map Circle
-			if position.latest && 12...15 ~= position.precisionBits {
+			if position.latest && position.isReducedPrecision {
 				let pp = PositionPrecision(rawValue: Int(position.precisionBits))
 				let radius: CLLocationDistance = pp?.precisionMeters ?? 0
 				if radius > 0.0 {
@@ -79,10 +82,11 @@ struct NodeMapContent: MapContent {
 										.onTapGesture {
 											selectedPosition = (selectedPosition == position ? nil : position)
 										}
-										.popover(item: $selectedPosition) { selection in
+										.hostedPopover(item: $selectedPosition) { selection in
 											PositionPopover(position: selection)
 												.padding()
 												.opacity(0.8)
+												.trackScreen(.positionDetail)
 												.presentationCompactAdaptation(.popover)
 										}
 
@@ -96,10 +100,11 @@ struct NodeMapContent: MapContent {
 										.onTapGesture {
 											selectedPosition = (selectedPosition == position ? nil : position)
 										}
-										.popover(item: $selectedPosition) { selection in
+										.hostedPopover(item: $selectedPosition) { selection in
 											PositionPopover(position: selection)
 												.padding()
 												.opacity(0.8)
+												.trackScreen(.positionDetail)
 												.presentationCompactAdaptation(.popover)
 										}
 								}
@@ -182,7 +187,7 @@ struct NodeMapContent: MapContent {
 			.strokeBorder(stroke, lineWidth: 2)
 			.frame(width: 12, height: 12)
 		let renderer = ImageRenderer(content: content)
-		renderer.scale = UIScreen.main.scale
+		renderer.scale = displayScale
 		let image = renderer.uiImage!
 		NodeMapContent.circleImageCache.setObject(image, forKey: key)
 		return image
@@ -199,7 +204,7 @@ struct NodeMapContent: MapContent {
 			.clipShape(Circle())
 			.frame(width: 16, height: 16)
 		let renderer = ImageRenderer(content: content)
-		renderer.scale = UIScreen.main.scale
+		renderer.scale = displayScale
 		let image = renderer.uiImage!
 		NodeMapContent.arrowImageCache.setObject(image, forKey: key)
 		return image

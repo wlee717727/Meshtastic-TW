@@ -62,17 +62,19 @@ struct NodeDistanceFilterBounds {
 	}
 }
 
+/// One filter set for a window. The node list, the map, and the contact list
+/// in that window observe this object. Another window has its own.
+///
+/// Toggles still save to the `nodeFilter.*` keys, so a new window and the next
+/// launch start from the last saved set. A window does not reload those keys
+/// after it is created, so two open windows can diverge. Search text is not saved.
 @MainActor
 final class NodeFilterParameters: ObservableObject {
 
-	/// Shared, app-wide filter instance. `NodeList`, `MeshMap`, and `UserList` all observe this
-	/// single object, so a filter set on one screen applies across the app. Using one shared
-	/// instance — rather than three independent `@StateObject`s — keeps behavior consistent with
-	/// the global `nodeFilter.*` persisted keys, which are not namespaced per screen.
-	static let shared = NodeFilterParameters()
-
 	private enum Keys {
 		static let isOnline = "nodeFilter.isOnline"
+		static let hidesUnheardOnCurrentLora = "nodeFilter.hidesUnheardOnCurrentLora"
+		static let isSigned = "nodeFilter.isSigned"
 		static let isPkiEncrypted = "nodeFilter.isPkiEncrypted"
 		static let isFavorite = "nodeFilter.isFavorite"
 		static let isIgnored = "nodeFilter.isIgnored"
@@ -94,6 +96,11 @@ final class NodeFilterParameters: ObservableObject {
 	// `@AppStorage` property inside an `ObservableObject` reads/writes `UserDefaults` but does NOT
 	// fire `objectWillChange`) and mirrors its value to `store` in `didSet` so it survives relaunch.
 	@Published var isOnline: Bool { didSet { store.set(isOnline, forKey: Keys.isOnline) } }
+	/// Hides nodes the radio has not heard on its current LoRa settings (firmware 2.8.1+).
+	@Published var hidesUnheardOnCurrentLora: Bool {
+		didSet { store.set(hidesUnheardOnCurrentLora, forKey: Keys.hidesUnheardOnCurrentLora) }
+	}
+	@Published var isSigned: Bool { didSet { store.set(isSigned, forKey: Keys.isSigned) } }
 	@Published var isPkiEncrypted: Bool { didSet { store.set(isPkiEncrypted, forKey: Keys.isPkiEncrypted) } }
 	@Published var isFavorite: Bool { didSet { store.set(isFavorite, forKey: Keys.isFavorite) } }
 	@Published var isIgnored: Bool { didSet { store.set(isIgnored, forKey: Keys.isIgnored) } }
@@ -146,6 +153,8 @@ final class NodeFilterParameters: ObservableObject {
 		// Property observers do not fire for assignments made inside `init`, so loading persisted
 		// values here reads from `store` without writing back to it.
 		isOnline = store.object(forKey: Keys.isOnline) as? Bool ?? false
+		hidesUnheardOnCurrentLora = store.object(forKey: Keys.hidesUnheardOnCurrentLora) as? Bool ?? false
+		isSigned = store.object(forKey: Keys.isSigned) as? Bool ?? false
 		isPkiEncrypted = store.object(forKey: Keys.isPkiEncrypted) as? Bool ?? false
 		isFavorite = store.object(forKey: Keys.isFavorite) as? Bool ?? false
 		isIgnored = store.object(forKey: Keys.isIgnored) as? Bool ?? false
@@ -167,6 +176,8 @@ final class NodeFilterParameters: ObservableObject {
 	func reset() {
 		searchText = ""
 		isOnline = false
+		hidesUnheardOnCurrentLora = false
+		isSigned = false
 		isPkiEncrypted = false
 		isFavorite = false
 		isIgnored = false
@@ -182,7 +193,7 @@ final class NodeFilterParameters: ObservableObject {
 
 	/// Whether any filter is actively narrowing results (ignoring search text).
 	var isFiltering: Bool {
-		isOnline || isPkiEncrypted || isFavorite || isIgnored || isEnvironment ||
+		isOnline || hidesUnheardOnCurrentLora || isSigned || isPkiEncrypted || isFavorite || isIgnored || isEnvironment ||
 		distanceFilter || hopsAway >= 0.0 || (roleFilter && !deviceRoles.isEmpty) ||
 		(viaLora && !viaMqtt) || (!viaLora && viaMqtt)
 	}
@@ -229,6 +240,8 @@ final class NodeFilterParameters: ObservableObject {
 				node.user?.hwModel,
 				node.user?.hwDisplayName,
 				node.user?.longName,
+				// By node number: a node without a user record can still have a display name.
+				NodeDisplayNameStore.displayName(for: node.num),
 				node.user?.shortName
 			].compactMap { $0 }.contains { $0.localizedCaseInsensitiveContains(text) }
 			if !matchesSearch { return false }
@@ -261,6 +274,13 @@ final class NodeFilterParameters: ObservableObject {
 			}
 			let threshold = onlineThreshold ?? Date().addingTimeInterval(-7_200)
 			if lastHeard < threshold { return false }
+		}
+
+		if hidesUnheardOnCurrentLora && node.isUnheardOnCurrentLora { return false }
+
+		// Signed filter
+		if isSigned {
+			if !node.hasXeddsaSigned { return false }
 		}
 
 		// Encrypted filter

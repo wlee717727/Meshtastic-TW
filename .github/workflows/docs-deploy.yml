@@ -1,10 +1,14 @@
 name: Deploy Docs
 
-# Builds and validates the docs on every push to main, but does NOT publish to
-# GitHub Pages. Only tagged releases publish (see docs-release.yml, on v*.*.*),
-# so changes merged to main never overwrite the released docs site between
-# releases. The live site reflects the most recent vX.Y.Z tag.
+# Builds and validates the docs on pull requests and every push to main, but
+# does NOT publish to GitHub Pages. Only tagged releases publish (see
+# docs-release.yml, on v*.*.*), so changes merged to main never overwrite the
+# released docs site between releases. The live site reflects the most recent
+# vX.Y.Z tag.
 on:
+  pull_request:
+    branches:
+      - main
   push:
     branches:
       - main
@@ -14,23 +18,75 @@ permissions:
 
 jobs:
   build-snapshots:
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Select Xcode
-        run: sudo xcode-select -s /Applications/Xcode_16.3.app/Contents/Developer
+        # 26.4 or later: mvt-tools 3.x, which VectorTiles needs, declares Swift tools 6.3.
+        run: sudo xcode-select -s /Applications/Xcode_26.4.1.app/Contents/Developer
+
+      - name: List iPhone simulators
+        # The destination names no iOS version, so the newest runtime this Xcode has is used.
+        # Listed so a missing device is obvious from the log.
+        run: xcrun simctl list devices available | grep -E "^-- |iPhone"
 
       - name: Regenerate doc snapshots
         run: |
-          xcodebuild test \
+          set -eo pipefail
+          # Each @Suite in this file needs its own Swift Testing selector. The list is
+          # checked against the structs declared in the file, so a suite the pattern
+          # misses fails the job instead of silently not running.
+          python3 - <<'PY' > /tmp/snapshot-suites.txt
+          import pathlib
+          import re
+          import sys
+
+          source = pathlib.Path("MeshtasticTests/SwiftUIViewSnapshotTests.swift").read_text()
+          suites = re.findall(r"@Suite\([^\n]+\)\s*\n(?:@MainActor\s*\n)?struct\s+(\w+SnapshotTests)\b", source)
+          declared = re.findall(r"^struct\s+(\w+SnapshotTests)\b", source, re.M)
+          missing = sorted(set(declared) - set(suites))
+          if missing:
+              print("snapshot suites without a recognised @Suite line:", *missing, file=sys.stderr)
+              sys.exit(1)
+          if not suites:
+              print("no snapshot suites found", file=sys.stderr)
+              sys.exit(1)
+          print(*suites, sep="\n")
+          PY
+          snapshot_tests=()
+          while IFS= read -r suite; do
+            snapshot_tests+=("-only-testing:MeshtasticTests/$suite")
+          done < /tmp/snapshot-suites.txt
+          if (( ${#snapshot_tests[@]} == 0 )); then
+            echo "no snapshot suites to run" >&2
+            exit 1
+          fi
+          echo "Running ${#snapshot_tests[@]} snapshot suites"
+
+          # tee the full log so a failure can surface the actual error lines — a bare
+          # `tail -20` swallowed the file/line of compile failures (e.g. the
+          # "unable to type-check this expression in reasonable time" incidents).
+          if ! xcodebuild test \
             -workspace Meshtastic.xcworkspace \
             -scheme Meshtastic \
-            -destination 'platform=iOS Simulator,name=iPhone 16' \
-            -only-testing:MeshtasticTests/SwiftUIViewSnapshotTests \
-            2>&1 | tail -20
-        continue-on-error: false
+            -destination 'platform=iOS Simulator,name=iPhone 17' \
+            "${snapshot_tests[@]}" \
+            2>&1 | tee /tmp/xcodebuild-snapshots.log | tail -20; then
+            echo "── error lines from full log ──" >&2
+            grep -E "error:|: Fatal error|failed \(|recorded an issue|✘ Test |dimensions changed" /tmp/xcodebuild-snapshots.log | head -40 >&2
+            exit 1
+          fi
+
+      - name: Verify snapshot tests leave references unchanged
+        run: |
+          changes="$(git status --porcelain -- MeshtasticTests/__Snapshots__ docs/assets/screenshots)"
+          if [[ -n "$changes" ]]; then
+            echo "Snapshot tests changed reference files:" >&2
+            echo "$changes" >&2
+            exit 1
+          fi
 
       - name: Copy snapshots to docs
         run: bash scripts/copy-snapshots.sh --output Meshtastic/Resources/docs/assets/screenshots

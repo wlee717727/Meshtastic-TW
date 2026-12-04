@@ -12,6 +12,7 @@ import SwiftData
 /// Settings screen showing all node backups with total storage usage and swipe-to-delete.
 struct BackupManagement: View {
 	@EnvironmentObject private var accessoryManager: AccessoryManager
+	@EnvironmentObject private var router: Router
 	@State private var backups: [BackupEntry] = []
 	@State private var totalSize: Int64 = 0
 	@State private var showDeleteConfirmation = false
@@ -60,7 +61,7 @@ struct BackupManagement: View {
 						.foregroundColor(.secondary)
 						.italic()
 				} else {
-					ForEach(backups, id: \.nodeNum) { entry in
+					ForEach(backups, id: \.key) { entry in
 						BackupRowView(
 							entry: entry,
 							showRestoreButton: showsInlineRestoreButton,
@@ -124,13 +125,13 @@ struct BackupManagement: View {
 						.symbolEffect(.pulse, isActive: isBackingUp)
 				}
 				.disabled(isBackingUp || isRestoringBackup)
-				.accessibilityLabel("Backup Now")
+				.accessibilityLabel(String(localized: "Backup Now", comment: "VoiceOver label for the backup now button"))
 			}
 		}
 		.onAppear {
 			refreshBackups()
 		}
-		.alert("Backup Failed", isPresented: Binding(
+		.hostedAlert("Backup Failed", isPresented: Binding(
 			get: { backupErrorMessage != nil },
 			set: { if !$0 { backupErrorMessage = nil } }
 		)) {
@@ -157,10 +158,10 @@ struct BackupManagement: View {
 				}
 			}
 		}
-		.alert("Delete Backup?", isPresented: $showDeleteConfirmation, presenting: entryToDelete) { entry in
+		.hostedAlert("Delete Backup?", isPresented: $showDeleteConfirmation, presenting: entryToDelete) { entry in
 			Button("Delete", role: .destructive) {
 				Task { @MainActor in
-					NodeBackupManager.shared.deleteBackup(forNode: entry.nodeNum)
+					NodeBackupManager.shared.deleteBackup(forKey: entry.key)
 					refreshBackups()
 				}
 			}
@@ -168,7 +169,7 @@ struct BackupManagement: View {
 		} message: { entry in
 			Text("This will permanently delete the backup for \(entry.nodeName ?? "Node \(entry.nodeNum)") and free \(ByteCountFormatter.string(fromByteCount: entry.fileSize, countStyle: .file)) of storage.")
 		}
-		.alert("Restore Failed", isPresented: Binding(
+		.hostedAlert("Restore Failed", isPresented: Binding(
 			get: { restoreErrorMessage != nil },
 			set: { if !$0 { restoreErrorMessage = nil } }
 		)) {
@@ -191,13 +192,26 @@ struct BackupManagement: View {
 			isRestoringBackup = false
 		}
 
-		let restoreResult = await backupCurrentAndRestoreDatabase(
-			forNode: entry.nodeNum,
-			accessoryManager: accessoryManager,
-			appState: accessoryManager.appState,
-			selectedTab: .settings,
-			disconnectCurrentDevice: true
-		)
+		// Resolve the outgoing node before the flow disconnects anything.
+		let currentNodeNum = accessoryManager.activeDeviceNum ?? {
+			let num = Int64(UserDefaults.preferredPeripheralNum)
+			return num > 0 ? num : nil
+		}()
+		let restoreResult: NodeBackupResult
+		do {
+			restoreResult = try await backupCurrentAndRestoreDatabase(
+				forNode: entry.nodeNum,
+				currentNodeNum: currentNodeNum,
+				accessoryManager: accessoryManager,
+				appState: accessoryManager.appState,
+				router: router,
+				selectedTab: .settings,
+				disconnectCurrentDevice: true
+			)
+		} catch {
+			restoreErrorMessage = error.localizedDescription
+			return
+		}
 
 		switch restoreResult {
 		case .success:
@@ -223,7 +237,11 @@ struct BackupManagement: View {
 		isBackingUp = true
 		defer { isBackingUp = false }
 
-		let result = await NodeBackupManager.shared.createBackup(forNode: nodeNum, nodeName: nodeName)
+		let result = await NodeBackupManager.shared.createBackup(
+			forNode: nodeNum,
+			deviceId: accessoryManager.connectedDeviceId,
+			nodeName: nodeName
+		)
 		switch result {
 		case .success:
 			refreshBackups()

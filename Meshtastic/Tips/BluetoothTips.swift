@@ -16,10 +16,10 @@ struct ConnectionTip: Tip {
 		Text("Connected Radio")
 	}
 	var message: Text? {
-		Text("Swipe left to disconnect. Long press to start the live activity.")
+		Text("Swipe left to disconnect. Long press for more options.")
 	}
 	var image: Image? {
-		Image(systemName: "antenna.radiowaves.left.and.right")
+		Image("custom.mesh.radio")
 	}
 	var options: [TipOption] {
 		Tips.IgnoresDisplayFrequency(true)

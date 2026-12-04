@@ -12,6 +12,12 @@ import OSLog
 struct PaxCounterLog: View {
 
 	@Environment(\.modelContext) private var context
+	@Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+	/// Table on iPhone shows only its first column, even in a regular size class.
+	private var showsWideTable: Bool {
+		horizontalSizeClass == .regular && UIDevice.current.userInterfaceIdiom != .phone
+	}
 	@EnvironmentObject var accessoryManager: AccessoryManager
 
 	@State private var isPresentingClearLogConfirm: Bool = false
@@ -38,8 +44,8 @@ struct PaxCounterLog: View {
 							y: .value("y", (point.wifi + point.ble))
 						)
 					}
-					.accessibilityLabel("Total PAX")
-					.accessibilityValue("X: \(pointTime), Y: \(point.wifi + point.ble)")
+					.accessibilityLabel(String(localized: "Total PAX at \(pointTime.formatted(date: .abbreviated, time: .shortened))", comment: "VoiceOver label for a total PAX point on the PAX counter chart. %@ is the timestamp."))
+					.accessibilityValue(String(localized: "\((point.wifi + point.ble).formatted()) devices", comment: "VoiceOver value spoken as a device count on the PAX counter chart. %@ is the number."))
 					.foregroundStyle(paxChartColor)
 					.interpolationMethod(.cardinal)
 
@@ -49,8 +55,8 @@ struct PaxCounterLog: View {
 							y: .value("y", point.wifi)
 						)
 					}
-					.accessibilityLabel("WiFi")
-					.accessibilityValue("X: \(pointTime), Y: \(point.wifi)")
+					.accessibilityLabel(String(localized: "Wi-Fi devices at \(pointTime.formatted(date: .abbreviated, time: .shortened))", comment: "VoiceOver label for a Wi-Fi device-count point on the PAX counter chart. %@ is the timestamp."))
+					.accessibilityValue(String(localized: "\(point.wifi.formatted()) devices", comment: "VoiceOver value spoken as a device count on the PAX counter chart. %@ is the number."))
 					.foregroundStyle(wifiChartColor)
 
 					Plot {
@@ -59,8 +65,8 @@ struct PaxCounterLog: View {
 							y: .value("y", point.ble)
 						)
 					}
-					.accessibilityLabel("BLE")
-					.accessibilityValue("X: \(pointTime), Y: \(point.ble)")
+					.accessibilityLabel(String(localized: "BLE devices at \(pointTime.formatted(date: .abbreviated, time: .shortened))", comment: "VoiceOver label for a BLE device-count point on the PAX counter chart. %@ is the timestamp."))
+					.accessibilityValue(String(localized: "\(point.ble.formatted()) devices", comment: "VoiceOver value spoken as a device count on the PAX counter chart. %@ is the number."))
 					.foregroundStyle(bleChartColor)
 				}
 			}
@@ -87,8 +93,7 @@ struct PaxCounterLog: View {
 					}
 					.frame(minHeight: 250)
 				}
-				if UIScreen.main.bounds.size.width > 768 && (UIDevice.current.userInterfaceIdiom == .pad || UIDevice.current.userInterfaceIdiom == .mac) {
-					// Add a table for mac and ipad
+				if showsWideTable {
 					Table(paxCounters) {
 						TableColumn("BLE") { pc in
 							Text("\(pc.ble)")
@@ -170,7 +175,7 @@ struct PaxCounterLog: View {
 						.controlSize(.large)
 						.padding(.bottom)
 						.padding(.leading)
-						.confirmationDialog(
+						.hostedConfirmation(
 							"Are you sure?",
 							isPresented: $isPresentingClearLogConfirm,
 							titleVisibility: .visible
@@ -196,6 +201,7 @@ struct PaxCounterLog: View {
 						} label: {
 							Label("Save", systemImage: "square.and.arrow.down")
 						}
+						.hostedWindowOnly()
 						.buttonStyle(.bordered)
 						.buttonBorderShape(.capsule)
 						.controlSize(.large)
@@ -223,7 +229,7 @@ struct PaxCounterLog: View {
 			isPresented: $isExporting,
 			document: CsvDocument(emptyCsv: exportString),
 			contentType: .commaSeparatedText,
-			defaultFilename: String("\(node.user?.longName ?? "Node") \("paxcounter.log".localized) \(Date.now.exportTimestamp)"),
+			defaultFilename: CsvDocument.exportFilename("\(node.user?.longName ?? "Node") \("paxcounter.log".localized) \(Date.now.exportTimestamp)"),
 			onCompletion: { result in
 				switch result {
 				case .success:

@@ -7,8 +7,8 @@
 set -euo pipefail
 
 # ── Defaults ──────────────────────────────────────────────────────────────────
-DOCS_SIZE_WARN_BYTES="${DOCS_SIZE_WARN_BYTES:-8388608}"   # 8 MB
-DOCS_SIZE_LIMIT_BYTES="${DOCS_SIZE_LIMIT_BYTES:-10485760}" # 10 MB
+DOCS_SIZE_WARN_BYTES="${DOCS_SIZE_WARN_BYTES:-12582912}"  # 12 MB
+DOCS_SIZE_LIMIT_BYTES="${DOCS_SIZE_LIMIT_BYTES:-15728640}" # 15 MB
 OUTPUT_DIR=""
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SOURCE_DIR="$REPO_ROOT/docs"
@@ -37,6 +37,29 @@ fi
 # ── Dependency check ──────────────────────────────────────────────────────────
 if ! command -v cmark-gfm &>/dev/null; then
     echo "error: cmark-gfm not found. Install with: brew install cmark-gfm" >&2
+    exit 1
+fi
+
+# ── Referenced-image guard ────────────────────────────────────────────────────
+# Every screenshot a docs page references must exist in docs/assets/screenshots.
+# Test snapshot references have doubled as docs sources before, and a deletion that
+# looks "test-only" can silently break doc pages — fail the build instead.
+# Fenced code blocks are stripped first so documentation *examples* (e.g. the
+# foo_light/foo_dark <picture> pattern in developer/testing.md) don't count as
+# real references.
+missing_images=()
+while IFS= read -r ref; do
+    [[ -f "$REPO_ROOT/docs/assets/screenshots/$ref" ]] || missing_images+=("$ref")
+done < <(
+    find "$REPO_ROOT/docs" -name '*.md' -print0 | xargs -0 awk '
+        /^[[:space:]]*```/ { in_fence = !in_fence; next }
+        !in_fence { print }
+    ' | grep -oh 'screenshots/[^")* ]*\.png' | sed 's|screenshots/||' | sort -u
+)
+if (( ${#missing_images[@]} > 0 )); then
+    echo "error: docs pages reference screenshots that do not exist in docs/assets/screenshots:" >&2
+    printf '  - %s\n' "${missing_images[@]}" >&2
+    echo "Restore the image(s) or update the referencing page — never delete images the docs use." >&2
     exit 1
 fi
 
@@ -122,8 +145,28 @@ html = re.sub(r"<blockquote>\s*<p>(.*?)</p>\s*</blockquote>", repl, html, flags=
 print(html, end="")
 ')"
 
-    # Rewrite internal .md hrefs to .html so in-app WKWebView links work
-    html_content="$(echo "$html_content" | sed 's|href="\([^"]*\)\.md"|href="\1.html"|g')"
+    # Rewrite internal .md hrefs to .html so in-app WKWebView links work, keeping any #heading,
+    # and give each heading the id the docs site (Jekyll's kramdown, GFM input) gives it, so those links land.
+    html_content="$(echo "$html_content" | python3 -c '
+import html, re, sys
+
+page = sys.stdin.read()
+page = re.sub(r"href=\"((?!https?:)[^\"#]*)\.md(#[^\"]*)?\"", lambda m: "href=\"" + m.group(1) + ".html" + (m.group(2) or "") + "\"", page)
+
+used = {}
+
+def heading_id(text):
+    # kramdown GFM: lowercase, keep word characters, hyphens, spaces and tabs, spaces and tabs
+    # to hyphens; repeats get -1, -2 and so on.
+    text = html.unescape(re.sub(r"<[^>]*>", "", text)).lower()
+    slug = re.sub(r"[ \t]", "-", re.sub(r"[^\w\- \t]", "", text)) or "section"
+    count = used.get(slug, 0)
+    used[slug] = count + 1
+    return slug if count == 0 else f"{slug}-{count}"
+
+page = re.sub(r"<h([1-6])>(.*?)</h\1>", lambda m: f"<h{m.group(1)} id=\"{heading_id(m.group(2))}\">{m.group(2)}</h{m.group(1)}>", page, flags=re.DOTALL)
+print(page, end="")
+')"
 
     local title
     # Extract first H1 as title; fall back to stem
@@ -140,9 +183,10 @@ print(html, end="")
 extract_keywords() {
     local html_file="$1"
     # Strip tags, lowercase, split on non-alpha, count, exclude stop words, take top 30
-    local stop_words="the a an and or but in on at to for of with is are was were be been being have has had do does did will would could should may might shall can this that these those it its we you they he she what when where how which who i me my our your"
+    local stop_words="the a an and or but in on at to for of with is are was were be been being have has had do does did will would could should may might shall can this that these those it its we you they he she what when where how which who i me my our your not over usually during use"
     cat "$html_file" \
         | sed 's/<[^>]*>//g' \
+        | sed 's/&[a-zA-Z0-9#]\{1,\};/ /g' \
         | tr '[:upper:]' '[:lower:]' \
         | tr -cs 'a-z0-9' '\n' \
         | grep -v '^[0-9]*$' \
@@ -207,6 +251,32 @@ for section in user developer; do
         PAGE_COUNT=$((PAGE_COUNT + 1))
     done
 done
+
+# ── Check heading links ───────────────────────────────────────────────────────
+# A link to a heading that isn't there opens the page at the top; warn so it gets fixed.
+python3 - "$OUTPUT_DIR" <<'PY'
+import os, re, sys
+
+root = sys.argv[1]
+ids = {}
+for section in ("user", "developer"):
+    folder = os.path.join(root, section)
+    if not os.path.isdir(folder):
+        continue
+    for name in os.listdir(folder):
+        if name.endswith(".html"):
+            with open(os.path.join(folder, name)) as f:
+                ids[os.path.join(folder, name)] = (f.read(),)
+for path, (page,) in ids.items():
+    for target, anchor in re.findall(r"href=\"((?!https?:)[^\"#]*)#([^\"]+)\"", page):
+        target_path = os.path.normpath(os.path.join(os.path.dirname(path), target)) if target else path
+        if target_path not in ids:
+            if target.endswith(".html") and os.path.dirname(os.path.dirname(target_path)) == os.path.normpath(root):
+                print(f"::warning::{os.path.relpath(path, root)} links to {os.path.relpath(target_path, root)}, which isn't a docs page")
+            continue
+        if f"id=\"{anchor}\"" not in ids[target_path][0]:
+            print(f"::warning::{os.path.relpath(path, root)} links to #{anchor} in {os.path.relpath(target_path, root)}, which has no such heading")
+PY
 
 # ── Write index.json ──────────────────────────────────────────────────────────
 INDEX_JSON="["

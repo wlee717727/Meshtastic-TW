@@ -24,7 +24,22 @@ enum AccessoryError: Error, LocalizedError {
 	case eventStreamCancelled
 	case coreBluetoothError(CBError)
 	case coreBluetoothATTError(CBATTError)
+	/// The radio has thrown away the pairing this device still holds — a factory erase, a
+	/// reflash, or its Bluetooth settings being cleared. Nothing the app does fixes it; the
+	/// stale pairing has to be removed in Settings first.
+	case bondLost
+	/// The radio asked for a Bluetooth PIN on a platform that can't enter one. visionOS allows
+	/// the pairing and then drops the link where iOS would show the PIN sheet, so a radio set to
+	/// a Random or Fixed PIN can't pair until its mode is changed from another device.
+	case pinEntryUnsupported
 	
+	/// Said the same way whichever code the failure arrives under. iOS reports a stale
+	/// pairing as CBError 14, as CBError.encryptionTimedOut, or as a CBATTError about
+	/// authentication or encryption, and the advice is the same for all of them.
+	static let bondLostAdvice = "The radio has deleted its stored pairing information, but your device has not. To resolve this, you must forget the radio under Settings > Bluetooth to clear the old, now invalid, pairing information.".localized
+
+	static let pinEntryUnsupportedAdvice = "Pairing stopped. Apple Vision Pro can't enter a Bluetooth PIN, so a radio set to a Random or Fixed PIN can't pair with it. Set the radio's Bluetooth pairing mode to No PIN (Just Works) from another device, then connect again.".localized
+
 	var errorDescription: String? {
 		switch self {
 		case .discoveryFailed(let message):
@@ -53,23 +68,40 @@ enum AccessoryError: Error, LocalizedError {
 			case .peripheralDisconnected: // 7
 				return "The Bluetooth connection to the radio was disconnected, it will automatically reconnect to the preferred radio when it is powered back on or finishes rebooting.".localized
 			case .peerRemovedPairingInformation: // 14
-				return "The radio has deleted its stored pairing information, but your device has not. To resolve this, you must forget the radio under Settings > Bluetooth to clear the old, now invalid, pairing information.".localized
+				return Self.bondLostAdvice
 			default:
 				// Fallback for other CBError codes
 				return "A Bluetooth error occurred: \(cbError.localizedDescription)"
 			}
+		case .bondLost:
+			return Self.bondLostAdvice
+		case .pinEntryUnsupported:
+			return Self.pinEntryUnsupportedAdvice
 		case .coreBluetoothATTError(let attError):
 			// Map specific CBATTError values to a more user-friendly message
 			switch attError.code {
 			case .insufficientAuthentication: // 5
-				return "Bluetooth \(attError.localizedDescription) Please try connecting again and check the BLE PIN carefully.".localized
+				return String(localized: "Bluetooth \(attError.localizedDescription) Please try connecting again and check the BLE PIN carefully.")
 			case .insufficientEncryption: // 15
-				return "Bluetooth \(attError.localizedDescription) Please try connecting again and check the BLE PIN carefully.".localized
+				return String(localized: "Bluetooth \(attError.localizedDescription) Please try connecting again and check the BLE PIN carefully.")
 			default:
 				// Fallback for other CBError codes
 				return "A Bluetooth Attribute Protocol error occurred: \(attError.localizedDescription)"
 			}
 		}
+	}
+}
+
+extension AccessoryError {
+	/// What to report when subscribing to notifications fails.
+	///
+	/// A radio that erased its pairing and a mistyped PIN arrive under the same Core
+	/// Bluetooth codes and need opposite advice — clear the pairing in Settings, or try the
+	/// PIN again. Having paired with this radio before is what separates them, so it has to
+	/// be decided here, while that is still known: tearing the connection down forgets it.
+	static func forNotifyFailure(_ error: Error, hadBond: Bool) -> Error {
+		guard hadBond, BLEConnection.isPairingFailure(error) else { return error }
+		return AccessoryError.bondLost
 	}
 }
 
@@ -105,6 +137,14 @@ enum AccessoryManagerState: Equatable {
 	}
 }
 
+private struct AutomaticConfigRefresh {
+	let owner: AutomaticChannelRefreshOwner
+	let sessionID: UUID
+	let channelRefreshBaselineByNode: [Int64: [ChannelRefreshSnapshot]]
+	var nodeNum: Int64?
+	var waiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+}
+
 @MainActor
 class AccessoryManager: ObservableObject, MqttClientProxyManagerDelegate {
 	// Singleton Access.  Conditionally compiled
@@ -117,7 +157,7 @@ class AccessoryManager: ObservableObject, MqttClientProxyManagerDelegate {
 	// Constants
 	let NONCE_ONLY_CONFIG = 69420
 	let NONCE_ONLY_DB = 69421
-	let minimumVersion = "2.5.18"
+	let minimumVersion = "2.5.14"
 	let securityVersion = "2.6.0"
 
 	// Global Objects
@@ -125,6 +165,15 @@ class AccessoryManager: ObservableObject, MqttClientProxyManagerDelegate {
 	// AppState and AccessoryManager are created
 	var appState: AppState!
 	lazy var context = PersistenceController.shared.context
+
+	/// Alert history for firmware `ClientNotification`s, keyed by notice identity, used to
+	/// back off repeats (see `shouldSurfaceFirmwareNotice`). In memory on purpose: after a
+	/// relaunch a standing notice alerts once more, which is the useful behaviour.
+	var firmwareNoticeHistory: [String: (count: Int, lastShown: Date)] = [:]
+	/// Delay before the Nth repeat of the same notice may alert again.
+	static let firmwareNoticeBackoff: [TimeInterval] = [0, 300, 1_800, 7_200, 43_200]
+	/// A notice unseen for this long is forgotten, so it alerts immediately if it returns.
+	static let firmwareNoticeForgetAfter: TimeInterval = 86_400
 	let mqttManager = MqttClientProxyManager.shared
 
 	// MARK: - Database reset
@@ -135,8 +184,22 @@ class AccessoryManager: ObservableObject, MqttClientProxyManagerDelegate {
 	/// ("destroyed by ModelContext.reset") when a reconnect reuses freed SQLite rowids.
 	func repointToFreshContainer() {
 		PersistenceController.shared.recreateContainer()
+		rebindToCurrentContainer()
+	}
+
+	/// The repoint minus the container recreation: rebuilds the MeshPackets actor and this
+	/// manager's cached context on whatever container PersistenceController currently holds.
+	/// Used when the caller already recreated the container (the store-destroy escalation) —
+	/// every recreation mints a potential stale observer bridge, so never recreate twice.
+	func rebindToCurrentContainer() {
 		MeshPackets.recreateShared()
 		context = PersistenceController.shared.context
+		// Re-deliver the new container to the SwiftUI environment immediately: the scene body
+		// re-evaluates on this bump and .modelContainer(...) reads the recreated container, so
+		// @Query subscriptions re-bind in place instead of staying attached to the old store
+		// (whose notifications they would otherwise process — the switch-nodes SIGTRAP,
+		// Datadog 324bff02). Deliberately NOT databaseResetID: no identity change, no teardown.
+		appState?.containerStamp = UUID()
 	}
 
 	/// `repointToFreshContainer()` plus a UI refresh: bumps `databaseResetID` so @Query-backed
@@ -150,8 +213,8 @@ class AccessoryManager: ObservableObject, MqttClientProxyManagerDelegate {
 	/// unmount those views first. Mirrors the node-switch flow in `backupCurrentAndRestoreDatabase`
 	/// (Views/Connect/Connect.swift).
 	func resetDatabaseAfterClear() async {
-		// `appState` (and its `router`) are wired up at launch and are required for the safety
-		// guarantee here. Bail loudly rather than recreating the container without first popping the
+		// `appState` is wired up at launch and is required for the safety guarantee
+		// here. Bail loudly rather than recreating the container without first popping the
 		// detail views: a half-done reset (container torn down, views still mounted) would
 		// reintroduce the exact ModelContext.reset crash this method exists to prevent. The data was
 		// already cleared by the preceding `clearDatabase`, so skipping the container swap is the
@@ -160,11 +223,7 @@ class AccessoryManager: ObservableObject, MqttClientProxyManagerDelegate {
 			Logger.data.error("💾 [Database] resetDatabaseAfterClear skipped: appState is nil — cannot pop views before recreating the container")
 			return
 		}
-		let router = appState.router
-		router.popToRoot(tab: .messages)
-		router.popToRoot(tab: .nodes)
-		router.popToRoot(tab: .map)
-		router.popToRoot(tab: .settings)
+		appState.sceneRouters.popAllStacks()
 		await Task.yield()
 		repointToFreshContainer()
 		appState.databaseResetID = UUID()
@@ -178,16 +237,65 @@ class AccessoryManager: ObservableObject, MqttClientProxyManagerDelegate {
 	@Published var activeDeviceNum: Int64?
 	@Published var allowDisconnect = false
 	@Published var lastConnectionError: Error?
+	/// Why the last radio switch stopped before clearing the store, for the Connect screen's alert.
+	@Published var radioSwitchFailure: String?
+	/// True while the connected radio's firmware is below `minimumVersion`. ContentView
+	/// presents the firmware update gate over the whole app while this is set.
+	@Published var firmwareUpdateRequired = false
 	@Published var isConnected: Bool = false
+	/// When the radio last finished sending its configuration.
+	///
+	/// Used to tell a fresh readback from a stale cache. Post-import verification is meaningless
+	/// against entities that still hold pre-import values: every item would look dropped. See
+	/// `DeviceProfileVerifier`.
+	@Published var lastConfigRefresh: Date?
+	/// When the radio's node database was last saved after a connect. Views that read values the
+	/// dump brings in (the unheard-on-current-LoRa notice) refresh on this, because the connect
+	/// reaches `.subscribed` before that save lands.
+	@Published var nodeDatabaseSavedAt: Date?
+	/// Bumped on each node database request and on disconnect, so a save finishing late for an
+	/// earlier request doesn't report the new one as saved.
+	private var nodeDatabaseSaveGeneration = 0
+	/// Node numbers in the node database download in progress. When it completes, nodes the radio
+	/// left out are marked unknown for heard-on-current-LoRa: the radio no longer has them.
+	var nodeDatabaseDumpNums: Set<Int64> = []
+	var nodeDatabaseDumpInProgress = false
+	/// The LoRa change the node database download in progress was asked for, or nil when it was
+	/// asked for by something else (the connect).
+	private var nodeDatabaseRequestLoRaChange: Int?
+	/// True from an app-initiated LoRa change until the node database asked for after the latest
+	/// one is saved. Until then the radio's heard-on-current-LoRa answers are for older settings,
+	/// so the unheard notice stays hidden rather than offering to remove nodes from them.
+	@Published private(set) var awaitingNodeDatabaseAfterLoRaChange = false
+	private var loraChangeTracker = LoRaChangeNodeDatabaseTracker() {
+		didSet { awaitingNodeDatabaseAfterLoRaChange = loraChangeTracker.isAwaiting }
+	}
 	@Published var isConnecting: Bool = false
 	@Published var isInBackground: Bool = false
 	@Published var firmwareEdition: FirmwareEditions = .vanilla
+	/// Mirrors the BLE transport's `TransportStatus`, most notably `.error(BLETransport.
+	/// poweredOffStatusMessage)` when CoreBluetooth reports `.poweredOff`. Nothing read
+	/// `BLETransport.status` before this (#2175): with the system "Bluetooth is turned off"
+	/// alert intentionally suppressed (#2162), the Connect tab needs its own signal to tell a
+	/// BLE user why no devices are appearing in Available Radios. Kept as the raw status (not
+	/// just a Bool) so other transport error states could drive similar UI later without
+	/// another round of plumbing. See `isBluetoothPoweredOff` below and `observeBLETransportStatus()`.
+	@Published var bleTransportStatus: TransportStatus = .uninitialized
+
+	/// MESHTASTIC_LOCKDOWN-hardened firmware state machine. See
+	/// Meshtastic/Helpers/LockdownCoordinator.swift and
+	/// specs/007-lockdown-mode/. Set by MeshtasticApp at startup.
+	var lockdownCoordinator: LockdownCoordinator?
 
 	/// Region → legal-preset lookup advertised by the connected radio during the
 	/// want_config handshake (FromRadio.region_presets, 2.8+). Empty when the
 	/// firmware predates the feature or hasn't sent it yet — callers must treat an
 	/// absent region (or an empty map) as "no constraint". Reset on disconnect.
 	@Published var loRaRegionPresets: [Config.LoRaConfig.RegionCode: RegionPresetInfo] = [:]
+	/// The connected radio's LoRa region as last reported or saved, by raw `RegionCode` value.
+	/// Nil until the radio sends its LoRa config, and after it disconnects. The Connect screen
+	/// and the radio setup trigger read it instead of fetching the config entity.
+	@Published var connectedLoRaRegionCode: Int?
 
 	var activeConnection: (device: Device, connection: any Connection)?
 
@@ -203,7 +311,20 @@ class AccessoryManager: ObservableObject, MqttClientProxyManagerDelegate {
 	public var wantRangeTestPackets = false
 	var wantStoreAndForwardPackets = false
 	var shouldAutomaticallyConnectToPreferredPeripheralAfterError = true
+	/// Set when a lost bond ends a connect. Auto-reconnect stays off for the rest of the app
+	/// session — reconnecting can never fix a lost bond, and any later transient error would
+	/// otherwise re-arm it and restart the loop. Manual connects are always allowed; only a
+	/// fresh app launch clears this.
+	var autoReconnectSuspendedForSession = false
 	var userRequestedConnectionCancellation = false
+
+	/// True while a device switch (backup → clear → restore → connect) is in flight.
+	/// Suppresses the discovery restart in `closeConnection()` and auto-connect on
+	/// discovery events: the disconnect at the start of a switch must not let discovery
+	/// fire a concurrent connect whose node dump would interleave with the database
+	/// clear/restore (one source of nodes bleeding between radios). Set/cleared by
+	/// `switchToDevice` (Views/Connect/Connect.swift).
+	var isSwitchingDevices = false
 
 	// Conncetion process
 	var connectionSteps: SequentialSteps?
@@ -211,17 +332,64 @@ class AccessoryManager: ObservableObject, MqttClientProxyManagerDelegate {
 	// Public due to file separation
 	var otaInProgress: Bool = false
 	var discoveryTask: Task<Void, Never>?
+	/// Consumes `BLETransport.statusUpdates()` for the lifetime of this manager; see
+	/// `observeBLETransportStatus()`.
+	var bleStatusTask: Task<Void, Never>?
 	var connectionEventTask: Task <Void, Error>?
 	var locationTask: Task<Void, Error>?
+	/// The detached device image/link pass spawned by connect Step 3b. Held so a disconnect can
+	/// cancel it — otherwise, on a captive portal, its ~78 image HEADs hang ~60s each (no request
+	/// timeout) past teardown, wasting network and pinning the hardware-list spinner.
+	var deviceRefreshTask: Task<Void, Never>?
 	var connectionStepper: SequentialSteps?
 	
 	// Flash counters — NOT @Published to avoid triggering re-renders of all observing views.
 	// RXTXIndicatorWidget observes these via onChange polling.
 	var packetsSent: Int = 0
 	var packetsReceived: Int = 0
+
+	/// Rolling estimate of inbound mesh-packet rate. Drives `isHighMeshTraffic`, which the map reads
+	/// to pause the trace-route 3D flyover when live traffic would make the flythrough janky. Fed one
+	/// `recordInboundPacket()` per inbound mesh packet in `processFromRadio`; the monitor self-starts
+	/// its decay timer on the first packet and is cleared via `reset()` on disconnect.
+	let meshTrafficMonitor = MeshTrafficMonitor.shared
+	/// The connected radio's screen, while the app is mirroring it.
+	let displayMirror = DisplayMirrorSession()
+
+	/// Every live packet the radio hears, for views that animate traffic. See `MeshPacketEvent`.
+	let packetEvents = PassthroughSubject<MeshPacketEvent, Never>()
+
+	/// Mirrors `meshTrafficMonitor.isHighTraffic` onto this ObservableObject so views already
+	/// observing AccessoryManager (e.g. the map) react to it without having to observe the nested
+	/// monitor. True while sustained inbound mesh traffic is high enough to pause the map flyover.
+	@Published private(set) var isHighMeshTraffic = false
+	private var meshTrafficCancellable: AnyCancellable?
+
+	/// Packet count at the last periodic MeshPackets recycle (see `didReceive`). The ingest
+	/// actor's ModelContext registers every entity it inserts or faults and never lets go, so a
+	/// long high-traffic session accumulates them without bound (a sustained TCP stress replay
+	/// reached millions of live model objects / multi-GB RSS). Recreating the actor releases
+	/// them; connect-time recreation alone doesn't help a session that stays connected.
+	var packetsAtLastIngestRecycle: Int = 0
+	/// How many packets between recycles. Each processed packet leaves a handful of registered
+	/// objects behind, so this bounds the ingest context's working set to a few hundred MB at
+	/// worst. Under a saturating TCP replay this fires every couple of minutes; on a busy real
+	/// mesh every ~10 minutes; on a quiet mesh it may never fire — which is fine, since
+	/// accumulation is proportional to packets processed. Recycling costs one context teardown
+	/// plus cold caches on the next few fetches.
+	static let ingestRecycleInterval = 5_000
+
+	// Debug counter: MQTT client-proxy downlink packets dropped before forwarding
+	// to the device because they carried no payload (see MqttForwardFilter). NOT
+	// @Published — read only for debug logging, so it needn't drive view updates.
+	// Mutated on the main actor: CocoaMQTT delivers delegate callbacks on its
+	// default main delegateQueue, so onMqttMessageReceived runs on MainActor.
+	var mqttProxyDroppedNoPayload: Int = 0
 	
 	// Continuations
-	var wantConfigContinuation: CheckedContinuation<Void, Error>?
+	private var activeAutomaticConfigRefresh: AutomaticConfigRefresh?
+	private var automaticConfigRefreshTask: Task<Void, Never>?
+	private var nextAutomaticConfigRefreshGeneration: UInt64 = 0
 	var firstDatabaseNodeInfoContinuation: CheckedContinuation<Void, Error>?
 	var wantDatabaseGate: AsyncGate = AsyncGate()
 
@@ -250,13 +418,52 @@ class AccessoryManager: ObservableObject, MqttClientProxyManagerDelegate {
 				Logger.data.warning("⚠️ [AccessoryManager] Memory warning — saved context")
 			}
 		}
+
+		observeBLETransportStatus()
+
+		// Mirror the traffic gate onto our own @Published so map views that already observe this
+		// manager pick up flyover pause/resume. Both objects live on the main actor, so the value
+		// only ever crosses on the main run loop.
+		meshTrafficCancellable = meshTrafficMonitor.$isHighTraffic
+			.removeDuplicates()
+			.sink { [weak self] isHigh in
+				self?.isHighMeshTraffic = isHigh
+			}
 	}
 
 	func transportForType(_ type: TransportType) -> Transport? {
 		return transports.first(where: {$0.type == type })
 	}
+
+	/// True once the BLE transport's status has settled on "Bluetooth is powered off"
+	/// (#2161/#2163). The Connect tab's Available Radios section uses this to show an inline
+	/// message prompting the user to enable Bluetooth in Settings — the system power alert is
+	/// intentionally suppressed (#2162), so this is the only in-app signal for a BLE user whose
+	/// device isn't showing up (#2175).
+	var isBluetoothPoweredOff: Bool {
+		if case .error(BLETransport.poweredOffStatusMessage) = bleTransportStatus {
+			return true
+		}
+		return false
+	}
+
+	/// Subscribes to the BLE transport's status stream for the lifetime of this manager and
+	/// mirrors every change onto `bleTransportStatus`. Safe to call more than once (e.g. from a
+	/// future re-init path) — cancels any prior subscription first.
+	private func observeBLETransportStatus() {
+		guard let bleTransport = transportForType(.ble) as? BLETransport else { return }
+		bleStatusTask?.cancel()
+		bleStatusTask = Task { @MainActor in
+			for await status in await bleTransport.statusUpdates() {
+				self.bleTransportStatus = status
+			}
+		}
+	}
 	
 	func connectToPreferredDevice(device: Device? = nil) {
+		// A firmware update owns the radio: reconnecting mid-update fights the
+		// updater for the device while it is rebooting into its bootloader.
+		if otaInProgress { return }
 		if !self.isConnected && !self.isConnecting,
 		   let preferredDevice = device ?? self.devices.first(where: { $0.id.uuidString == UserDefaults.preferredPeripheralId }) {
 			Task {
@@ -266,39 +473,161 @@ class AccessoryManager: ObservableObject, MqttClientProxyManagerDelegate {
 	}
 
 	func sendWantConfig() async throws {
-		if let inProgressWantConfigContinuation = wantConfigContinuation {
-			Logger.transport.info("[Accessory] Existing continuation for wantConfig(Config). Cancelling.")
-			wantConfigContinuation = nil
-			inProgressWantConfigContinuation.resume(throwing: CancellationError())
+		if let activeAutomaticConfigRefresh {
+			return try await waitForAutomaticConfigRefresh(activeAutomaticConfigRefresh.owner)
 		}
 		guard let connection = activeConnection?.connection else {
 			Logger.transport.error("Unable to send wantConfig (config): No device connected")
 			return
 		}
 
-		_ = await MeshPackets.shared.clearStaleNodes(nodeExpireDays: Int(UserDefaults.purgeStaleNodeDays))
-		
-		try await withTaskCancellationHandler {
+		// Note: stale-node pruning used to run here, serializing a full fetch+delete+save on the
+		// ingestion actor ahead of the config handshake and node-DB dump (one cause of slow/hung
+		// connects). It now runs after the connection completes — see connect() Step 8 — where it
+		// also prunes against post-dump lastHeard values instead of pre-dump ones.
+		nextAutomaticConfigRefreshGeneration &+= 1
+		let owner = AutomaticChannelRefreshOwner(
+			sessionID: activeConnection?.device.id ?? UUID(),
+			generation: nextAutomaticConfigRefreshGeneration
+		)
+		let channelRefreshBaselineByNode = MeshPackets.captureChannelRefreshBaselines(in: context)
+		activeAutomaticConfigRefresh = AutomaticConfigRefresh(
+			owner: owner,
+			sessionID: owner.sessionID,
+			channelRefreshBaselineByNode: channelRefreshBaselineByNode,
+			nodeNum: activeConnection?.device.num ?? activeDeviceNum
+		)
+		automaticConfigRefreshTask = Task { @MainActor [weak self] in
+			await self?.runAutomaticConfigRefresh(owner: owner, connection: connection)
+		}
+		try await waitForAutomaticConfigRefresh(owner)
+	}
+
+	private func runAutomaticConfigRefresh(owner: AutomaticChannelRefreshOwner, connection: Connection) async {
+		guard !Task.isCancelled, activeAutomaticConfigRefresh?.owner == owner else { return }
+		do {
+			try Task.checkCancellation()
 			var toRadio: ToRadio = ToRadio()
 			toRadio.wantConfigID = UInt32(NONCE_ONLY_CONFIG)
-			try await self.send(toRadio)
+			try await send(toRadio)
+			try Task.checkCancellation()
 			try await connection.startDrainPendingPackets()
-			try await withCheckedThrowingContinuation { cont in
-				self.wantConfigContinuation = cont
+			try Task.checkCancellation()
+		} catch {
+			await finishAutomaticConfigRefresh(owner: owner, error: error)
+		}
+	}
+
+	private func waitForAutomaticConfigRefresh(_ owner: AutomaticChannelRefreshOwner) async throws {
+		let waiterID = UUID()
+		try await withTaskCancellationHandler {
+			try await withCheckedThrowingContinuation { continuation in
+				registerAutomaticConfigRefreshWaiter(continuation, id: waiterID, owner: owner)
 			}
-			self.wantConfigContinuation = nil
-			Logger.transport.info("✅ [Accessory] NONCE_ONLY_CONFIG Done")
 		} onCancel: {
 			Task { @MainActor in
-				if let continuation = wantConfigContinuation {
-					wantConfigContinuation = nil
-					continuation.resume(throwing: CancellationError())
-				}
+				self.cancelAutomaticConfigRefreshWaiter(id: waiterID, owner: owner)
 			}
 		}
 	}
 
-	func sendWantDatabase() async throws {
+	private func registerAutomaticConfigRefreshWaiter(
+		_ continuation: CheckedContinuation<Void, Error>,
+		id: UUID,
+		owner: AutomaticChannelRefreshOwner
+	) {
+		guard !Task.isCancelled,
+			  var refresh = activeAutomaticConfigRefresh,
+			  refresh.owner == owner else {
+			continuation.resume(throwing: CancellationError())
+			return
+		}
+		refresh.waiters[id] = continuation
+		activeAutomaticConfigRefresh = refresh
+	}
+
+	private func cancelAutomaticConfigRefreshWaiter(id: UUID, owner: AutomaticChannelRefreshOwner) {
+		guard var refresh = activeAutomaticConfigRefresh,
+			  refresh.owner == owner,
+			  let continuation = refresh.waiters.removeValue(forKey: id) else { return }
+		activeAutomaticConfigRefresh = refresh
+		continuation.resume(throwing: CancellationError())
+	}
+
+	private func finishAutomaticConfigRefresh(owner: AutomaticChannelRefreshOwner, error: Error?) async {
+		guard let refresh = activeAutomaticConfigRefresh, refresh.owner == owner else { return }
+		activeAutomaticConfigRefresh = nil
+		automaticConfigRefreshTask = nil
+		if let error {
+			if let nodeNum = refresh.nodeNum {
+				await MeshPackets.shared.discardChannelRefreshStage(for: nodeNum, owner: owner)
+			}
+			for continuation in refresh.waiters.values {
+				continuation.resume(throwing: error)
+			}
+		} else {
+			for continuation in refresh.waiters.values {
+				continuation.resume()
+			}
+		}
+	}
+
+	func beginAutomaticChannelRefreshStageIfNeeded(for nodeNum: Int64) async {
+		guard var refresh = activeAutomaticConfigRefresh,
+			  refresh.sessionID == activeConnection?.device.id else { return }
+		refresh.nodeNum = nodeNum
+		activeAutomaticConfigRefresh = refresh
+		let owner = refresh.owner
+		let didBegin = await MeshPackets.shared.beginChannelRefreshStage(
+			for: nodeNum,
+			owner: owner,
+			baseline: refresh.channelRefreshBaselineByNode[nodeNum] ?? []
+		)
+		guard didBegin, activeAutomaticConfigRefresh?.owner == owner else {
+			if didBegin {
+				await MeshPackets.shared.discardChannelRefreshStage(for: nodeNum, owner: owner)
+			}
+			return
+		}
+	}
+
+	/// Asks the connected radio for its node database again after its LoRa settings changed.
+	///
+	/// Firmware 2.8 applies a LoRa change without rebooting, so there is no reconnect and no fresh
+	/// node database, and the radio's NodeInfo.heard_on_current_lora answers for the new settings
+	/// never reach the app. The database completion saves the dump and publishes
+	/// `nodeDatabaseSavedAt`, which is what the unheard notice and node rows refresh on.
+	func refreshNodeDatabaseAfterLoRaChange() {
+		guard reportsHeardOnCurrentLora, isConnected else { return }
+		let generation = loraChangeTracker.changed()
+		Task { @MainActor in
+			// Let the radio finish reprogramming the modem before asking.
+			try? await Task.sleep(for: .seconds(2))
+			// One download at a time: the completion doesn't say which request it answers.
+			while self.nodeDatabaseDumpInProgress, self.isConnected {
+				try? await Task.sleep(for: .milliseconds(250))
+			}
+			guard self.isConnected else {
+				self.loraChangeTracker.reset()
+				return
+			}
+			// A newer change is waiting its turn and will ask instead.
+			guard self.loraChangeTracker.request(generation) else { return }
+			do {
+				try await self.sendWantDatabase(forLoRaChange: generation)
+			} catch {
+				Logger.transport.error("[LoRa] Could not refresh the node database after a settings change: \(error.localizedDescription, privacy: .public)")
+				self.loraChangeTracker.finished(generation)
+			}
+		}
+	}
+
+	func sendWantDatabase(forLoRaChange loraChange: Int? = nil) async throws {
+		nodeDatabaseRequestLoRaChange = loraChange
+		nodeDatabaseSaveGeneration += 1
+		nodeDatabaseSavedAt = nil
+		nodeDatabaseDumpNums = []
+		nodeDatabaseDumpInProgress = true
 		if let firstDatabaseNodeInfoContinuation = firstDatabaseNodeInfoContinuation {
 			Logger.transport.info("[Accessory] Existing continuation for firstDatabaseNodeInfo. Cancelling.")
 			self.firstDatabaseNodeInfoContinuation = nil
@@ -345,19 +674,53 @@ class AccessoryManager: ObservableObject, MqttClientProxyManagerDelegate {
 		isClosingConnection = true
 		defer { isClosingConnection = false }
 
+		nodeDatabaseSaveGeneration += 1
+		nodeDatabaseSavedAt = nil
+
 		Logger.transport.debug("[AccessoryManager] received disconnect request")
+
+		let closingNodeNum = activeConnection?.device.num ?? activeDeviceNum
 
 		if let activeConnection {
 			updateDevice(deviceId: activeConnection.device.id, key: \.connectionState, value: .disconnected)
 			self.activeConnection = nil
 		}
 		self.activeDeviceNum = nil
-		
+		self.connectedLoRaRegionCode = nil
+		self.firmwareUpdateRequired = false
+		// A dropped connection never finishes its download; the reconnect brings a fresh one.
+		loraChangeTracker.reset()
+		nodeDatabaseDumpInProgress = false
+		nodeDatabaseRequestLoRaChange = nil
+		if let refresh = activeAutomaticConfigRefresh {
+			automaticConfigRefreshTask?.cancel()
+			await finishAutomaticConfigRefresh(owner: refresh.owner, error: CancellationError())
+		} else if let closingNodeNum {
+			await MeshPackets.shared.discardChannelRefreshStage(for: closingNodeNum)
+		}
+
+		// Lockdown: clear per-connection state. If a Lock Now was in flight, the
+		// disconnect resolves the coordinator to `.lockNowAcknowledged`.
+		lockdownCoordinator?.onDisconnect()
+
+		// The radio forgets the stream on disconnect; drop the last screen so it isn't shown as live.
+		displayMirror.reset()
+
+		// Stop sampling and clear the traffic gate so a stale "high traffic" flag can't linger and
+		// keep the map flyover paused after the mesh goes quiet on disconnect.
+		meshTrafficMonitor.reset()
+
 		connectionEventTask?.cancel()
 		connectionEventTask = nil
-		
+
 		locationTask?.cancel()
 		locationTask = nil
+
+		// Cancel the detached device image/link pass so its outstanding image HEADs unwind instead of
+		// hanging past teardown. The pass leaves the throttle un-armed when cancelled, so the next
+		// connect still runs a real restore.
+		deviceRefreshTask?.cancel()
+		deviceRefreshTask = nil
 		
 		await heartbeatTimer?.cancel(withReason: "Closing connection")
 		await heartbeatResponseTimer?.cancel(withReason: "Closing connection")
@@ -365,10 +728,6 @@ class AccessoryManager: ObservableObject, MqttClientProxyManagerDelegate {
 		heartbeatResponseTimer = nil
 		
 		// Clean up continuations — nil before resume to prevent double-resume races
-		if let continuation = wantConfigContinuation {
-			wantConfigContinuation = nil
-			continuation.resume(throwing: CancellationError())
-		}
 		if let continuation = firstDatabaseNodeInfoContinuation {
 			firstDatabaseNodeInfoContinuation = nil
 			continuation.resume(throwing: CancellationError())
@@ -394,8 +753,14 @@ class AccessoryManager: ObservableObject, MqttClientProxyManagerDelegate {
 		// startDiscovery() would silently no-op and the device would never reappear in the list.
 		discoveryTask?.cancel()
 		discoveryTask = nil
-		
-		self.startDiscovery()
+
+		// During a device switch the teardown must NOT re-arm discovery: with autoconnect on,
+		// discovery can immediately re-connect (and start a node dump) while the switch is
+		// still clearing/restoring the database — interleaving one radio's dump with another
+		// radio's data. The switch flow restarts discovery itself if its connect fails.
+		if !isSwitchingDevices {
+			self.startDiscovery()
+		}
 	}
 	
 	// Should only be called by UI-facing callers.
@@ -408,9 +773,21 @@ class AccessoryManager: ObservableObject, MqttClientProxyManagerDelegate {
 		// Flush any debounced position/telemetry saves before disconnecting
 		await MeshPackets.shared.flushDebouncedSaves()
 
-		// Close out the connection
-		if let activeConnection = activeConnection {
-			try await activeConnection.connection.disconnect(withError: nil, shouldReconnect: false)
+		// Close out the transport, then finish manager teardown before returning. Connection
+		// events are asynchronous, so awaiting the transport alone can leave activeConnection set.
+		var disconnectError: Error?
+		if let activeConnection {
+			do {
+				try await activeConnection.connection.disconnect(withError: nil, shouldReconnect: false)
+			} catch {
+				disconnectError = error
+			}
+		}
+		try await closeConnection()
+		updateState(.discovering)
+
+		if let disconnectError {
+			throw disconnectError
 		}
 	}
 
@@ -441,14 +818,11 @@ class AccessoryManager: ObservableObject, MqttClientProxyManagerDelegate {
 		// Update the device in the devices array if it exists
 		if let index = devices.firstIndex(where: { $0.id == deviceId }) {
 			var device = devices[index]
-			device[keyPath: key] = value
 			if device[keyPath: key] != value {
-				// Update the @Published stuff for the UI
-				self.objectWillChange.send()
-				
-				if let index = devices.firstIndex(where: { $0.id == deviceId }) {
-					devices[index] = device
-				}
+				// No objectWillChange here: `devices` is @Published, so assigning to it
+				// notifies on its own. Sending as well invalidated twice per change.
+				device[keyPath: key] = value
+				devices[index] = device
 			}
 		} else {
 			// Durring active connections, this discover list will be empty, so this is expected.
@@ -476,6 +850,10 @@ class AccessoryManager: ObservableObject, MqttClientProxyManagerDelegate {
 			self.isConnecting = false
 		}
 		self.state = newState
+		// Widgets must never show a dead link as live; every state change
+		// refreshes the shared snapshot (debounced in the broker).
+		WidgetDataBroker.shared.refresh(.connection)
+		MeshLiveActivityManager.shared.connectionStateChanged(newState)
 	}
 
 	func send(_ data: ToRadio, debugDescription: String? = nil) async throws {
@@ -485,6 +863,8 @@ class AccessoryManager: ObservableObject, MqttClientProxyManagerDelegate {
 			  await active.connection.isConnected else {
 			throw AccessoryError.connectionFailed("Not connected to any device")
 		}
+		// Before the send, so a fast reply from the connected radio finds its request.
+		AdminRequestTracker.recordIfAdminRequest(data.packet)
 		try await active.connection.send(data)
 		if let debugDescription {
 			Logger.transport.info("📻 \(debugDescription, privacy: .public)")
@@ -504,6 +884,16 @@ class AccessoryManager: ObservableObject, MqttClientProxyManagerDelegate {
 			}
 			// Logger.transport.info("✅ [Accessory] didReceive: \(fromRadio.payloadVariant.debugDescription)")
 			await self.processFromRadio(fromRadio)
+			// Periodically recycle the ingest actor so its ModelContext releases accumulated
+			// registered objects (see packetsAtLastIngestRecycle). Only while subscribed —
+			// never mid node-DB retrieval — and only here, between packets, where no in-flight
+			// handler still holds the retiring instance. Flush first: recreateShared's
+			// invalidate deliberately drops a retired instance's pending writes.
+			if case .subscribed = state, packetsReceived - packetsAtLastIngestRecycle >= Self.ingestRecycleInterval {
+				packetsAtLastIngestRecycle = packetsReceived
+				await MeshPackets.shared.flushDebouncedSaves()
+				MeshPackets.recreateShared()
+			}
 			Task {
 				await self.heartbeatResponseTimer?.cancel(withReason: "Data packet received")
 				await self.heartbeatTimer?.reset(delay: .seconds(Self.heartbeatInterval))
@@ -537,18 +927,26 @@ class AccessoryManager: ObservableObject, MqttClientProxyManagerDelegate {
 				if case .errorWithoutReconnect = event {
 					shouldAutomaticallyConnectToPreferredPeripheralAfterError = false
 				} else {
-					shouldAutomaticallyConnectToPreferredPeripheralAfterError = true
+					// A suspended session stays suspended: a transient error after a lost bond
+					// must not re-arm the reconnect loop the suspension exists to end.
+					shouldAutomaticallyConnectToPreferredPeripheralAfterError = !autoReconnectSuspendedForSession
 				}
 				
 				Logger.transport.info("🚨 [Accessory] didReceive with failure: \(error.localizedDescription, privacy: .public) (willReconnect = \(self.shouldAutomaticallyConnectToPreferredPeripheralAfterError, privacy: .public))")
 
 				lastConnectionError = error
 				
-				if let connectionStepper = self.connectionStepper {
-					// If we're in the midst of a connection process, tell the stepper that something happened
-					// This cancels retry connection attempts if we've been asked not to reconnect
-					await connectionStepper.cancelCurrentlyExecutingStep(withError: error, cancelFullProcess: !shouldAutomaticallyConnectToPreferredPeripheralAfterError)
+				// If we're in the midst of a connection process, tell the stepper that something happened
+				// This cancels retry connection attempts if we've been asked not to reconnect.
+				// A stepper that has already finished its steps won't act on the error, so fall
+				// through and close the connection here instead.
+				if let connectionStepper = self.connectionStepper,
+				   await connectionStepper.cancelCurrentlyExecutingStep(withError: error, cancelFullProcess: !shouldAutomaticallyConnectToPreferredPeripheralAfterError) {
+					// The stepper fails the current attempt and retries or gives up.
 				} else {
+					if self.connectionStepper != nil {
+						Logger.transport.error("🚨 [Accessory] Connect process had already finished its steps; closing the connection here")
+					}
 					// Normal processing.  Expose the error and disconnect
 					try? await self.closeConnection()
 					
@@ -561,8 +959,12 @@ class AccessoryManager: ObservableObject, MqttClientProxyManagerDelegate {
 			}
 			
 		case .disconnected:
+			guard !shouldIgnoreTransientEvent else {
+				Logger.transport.info("[Accessory] Ignoring disconnect event during teardown.")
+				return
+			}
 			Task {
-				// This is user-initatied, so don't reconnect
+				// This is user-initiated, so don't reconnect
 				shouldAutomaticallyConnectToPreferredPeripheralAfterError = false
 				try? await self.closeConnection()
 				updateState(.discovering)
@@ -632,9 +1034,17 @@ class AccessoryManager: ObservableObject, MqttClientProxyManagerDelegate {
 			await handleMyInfo(myNodeInfo)
 
 		case .packet(let packet):
+			// Feed the traffic-rate estimator one tick per inbound mesh packet — this is the busy path
+			// whose re-renders make the map flyover stutter, so it's exactly what we want to measure.
+			meshTrafficMonitor.recordInboundPacket()
+			// Not during a node database download: nothing in it is live traffic.
+			if !nodeDatabaseDumpInProgress, let event = MeshPacketEvent(packet: packet) {
+				packetEvents.send(event)
+			}
 			// All received packets get passed through updateAnyPacketFrom to update lastHeard, rxSnr, etc. (like firmware's NodeDB::updateFrom).
 			if let connectedNodeNum = self.activeDeviceNum {
-				await MeshPackets.shared.updateAnyPacketFrom(packet: packet, activeDeviceNum: connectedNodeNum)
+				await MeshPackets.shared.updateAnyPacketFrom(packet: packet, activeDeviceNum: connectedNodeNum,
+				                                             reportsHeardOnCurrentLora: reportsHeardOnCurrentLora)
 			} else {
 				Logger.mesh.error("🕸️ Unable to determine connectedNodeNum for updateAnyPacketFrom. Skipping.")
 			}
@@ -698,9 +1108,11 @@ class AccessoryManager: ObservableObject, MqttClientProxyManagerDelegate {
 						Logger.mesh.error("🕸️ No active connection. Unable to determine connectedNodeNum for routingPacket.")
 						return
 					}
+					RemoteShellSession.deliverRouting(packet)
+					TelemetryRequestTracker.shared.deliverRouting(packet)
 					await MeshPackets.shared.routingPacket(packet: packet, connectedNodeNum: deviceNum)
 				case .adminApp:
-					await MeshPackets.shared.adminAppPacket(packet: packet)
+					await MeshPackets.shared.adminAppPacket(packet: packet, connectedNodeNum: self.activeDeviceNum)
 				case .replyApp:
 					Logger.mesh.info("[Reply] packet received from \(packet.from.toHex(), privacy: .public)")
 					guard let deviceNum = activeConnection?.device.num else {
@@ -738,6 +1150,7 @@ class AccessoryManager: ObservableObject, MqttClientProxyManagerDelegate {
 						Logger.mesh.error("🕸️ No active connection. Unable to determine connectedNodeNum for telemetryApp.")
 						return
 					}
+					TelemetryRequestTracker.shared.deliverReply(packet)
 					await MeshPackets.shared.telemetryPacket(packet: packet, connectedNode: deviceNum)
 				case .textMessageCompressedApp:
 					Logger.mesh.info("[Text Message Compressed] packet received from \(packet.from.toHex(), privacy: .public)")
@@ -759,18 +1172,30 @@ class AccessoryManager: ObservableObject, MqttClientProxyManagerDelegate {
 					handleTraceRouteApp(packet)
 				case .neighborinfoApp:
 					if let neighborInfo = try? NeighborInfo(serializedBytes: decodedInfo.packet.decoded.payload) {
+						Logger.mesh.info("[Neighbor Info] packet received from \(packet.from.toHex(), privacy: .public) — \(neighborInfo.neighbors.count, privacy: .public) neighbors")
 						if let engine = discoveryScanEngine, engine.isScanning {
 							engine.handleNeighborInfo(neighborInfo, packet: decodedInfo.packet)
-						} else {
-							Logger.mesh.info("[Neighbor Info] packet received from \(packet.from.toHex(), privacy: .public) — \(neighborInfo.neighbors.count, privacy: .public) neighbors")
 						}
+						await MeshPackets.shared.neighborInfoPacket(neighborInfo, packet: decodedInfo.packet)
 					}
 				case .paxcounterApp:
 					await MeshPackets.shared.paxCounterPacket(packet: decodedInfo.packet)
 				case .mapReportApp:
 					Logger.mesh.info("[Map Report] packet received from \(packet.from.toHex(), privacy: .public)")
 				case .meshBeaconApp:
-					Logger.mesh.info("[Mesh Beacon] packet received from \(packet.from.toHex(), privacy: .public)")
+					if let beacon = try? MeshBeacon(serializedBytes: decodedInfo.packet.decoded.payload) {
+						if let engine = discoveryScanEngine, engine.isScanning {
+							engine.handleBeacon(beacon, packet: decodedInfo.packet)
+						} else {
+							// No active scan: passively capture the beacon as a session-less record so it
+							// shows in the Beacons list and feeds the next scan setup (FR-015). Two gates
+							// apply: "no active scan" here, plus the connected node's MeshBeaconConfig
+							// FLAG_LISTEN_ENABLED enforced inside ingestPassiveBeacon.
+							ingestPassiveBeacon(beacon, packet: decodedInfo.packet)
+						}
+					} else {
+						Logger.mesh.info("[Mesh Beacon] packet received from \(packet.from.toHex(), privacy: .public) — failed to decode payload")
+					}
 				case .UNRECOGNIZED:
 					Logger.mesh.info("[Unrecognized] packet received from \(packet.from.toHex(), privacy: .public)")
 				case .max:
@@ -791,8 +1216,12 @@ class AccessoryManager: ObservableObject, MqttClientProxyManagerDelegate {
 					Logger.mesh.info("[Group Alarm] packet received from \(packet.from.toHex(), privacy: .public)")
 				case .lorawanBridge:
 					Logger.mesh.info("[LoRaWAN Bridge] packet received from \(packet.from.toHex(), privacy: .public)")
+				case .loraOtaApp:
+					Logger.mesh.info("[LoRa OTA] packet received from \(packet.from.toHex(), privacy: .public)")
 				case .remoteShellApp:
-					Logger.mesh.info("[Remote Shell] packet received from \(packet.from.toHex(), privacy: .public)")
+					RemoteShellSession.deliver(packet)
+				case .pagingApp:
+					Logger.mesh.info("[Paging] packet received from \(packet.from.toHex(), privacy: .public)")
 				case .unknownApp:
 					Logger.mesh.info("[Unknown] packet received from \(packet.from.toHex(), privacy: .public)")
 				}
@@ -857,33 +1286,72 @@ class AccessoryManager: ObservableObject, MqttClientProxyManagerDelegate {
 			Logger.transport.info("✅ [Accessory] Notifying completions that have completed for configCompleteID: \(configCompleteID)")
 			switch configCompleteID {
 			case UInt32(NONCE_ONLY_CONFIG):
-				if let continuation = wantConfigContinuation {
-					wantConfigContinuation = nil
-					continuation.resume()
+				guard let refresh = activeAutomaticConfigRefresh,
+					  refresh.sessionID == activeConnection?.device.id else {
+					Logger.transport.warning("[Accessory] Ignoring config completion without its active refresh owner")
+					break
 				}
+				// Only an owned config completion proves the cached configuration is fresh.
+				lastConfigRefresh = Date()
+				if let completedNodeNum = refresh.nodeNum {
+					await MeshPackets.shared.commitChannelRefreshStage(for: completedNodeNum, owner: refresh.owner)
+					// The first point where both the whole channel set and the LoRa config are in.
+					await reconcileChannelConversations()
+					MeshShareSnapshotBuilder.refresh(nodeNum: completedNodeNum, context: context)
+					WidgetDataBroker.shared.refresh(.config)
+				}
+				await finishAutomaticConfigRefresh(owner: refresh.owner, error: nil)
 				
 			case UInt32(NONCE_ONLY_DB):
 				// Open the gate for the wantDatabaseContinuation
 				Task { await wantDatabaseGate.open() }
-				
+
 				// If we get the "done" for NONCE_ONLY_DB, but are still waiting for the first NodeInfo,
 				// Then the database is probably empty, and can continue
 				if let firstDatabaseNodeInfoContinuation {
 					self.firstDatabaseNodeInfoContinuation = nil
 					firstDatabaseNodeInfoContinuation.resume()
 				}
-				
+
 				// Perform a single batch save after database retrieval completes
 				// This significantly improves performance on reconnect
-				do {
-					try context.save()
-					Logger.data.info("💾 [Database] Batch saved all node info after database retrieval")
+				let dumpNums = nodeDatabaseDumpNums
+				let dumpWasRequested = nodeDatabaseDumpInProgress
+				nodeDatabaseDumpInProgress = false
+				let saveGeneration = nodeDatabaseSaveGeneration
+				let loraChange = nodeDatabaseRequestLoRaChange
+				nodeDatabaseRequestLoRaChange = nil
+				Task {
+					// The dump was ingested with deferred saves on the MeshPackets actor
+					// (see handleNodeInfo); flush it so every node from the dump is persisted
+					// now rather than waiting on the debounce timer.
+					await MeshPackets.shared.flushDebouncedSaves()
+					if dumpWasRequested, !dumpNums.isEmpty, reportsHeardOnCurrentLora {
+						await MeshPackets.shared.markAbsentFromRadio(presentNums: dumpNums)
+					}
+					do {
+						try context.save()
+						if let loraChange {
+							loraChangeTracker.finished(loraChange)
+						}
+						if nodeDatabaseSaveGeneration == saveGeneration {
+							nodeDatabaseSavedAt = Date()
+						}
+						Logger.data.info("💾 [Database] Batch saved all node info after database retrieval")
+						if let activeDeviceNum {
+							MeshShareSnapshotBuilder.refresh(
+								nodeNum: activeDeviceNum,
+								context: context
+							)
+							WidgetDataBroker.shared.refresh(.config)
+						}
 
-					// Push updated node data to the companion Watch app
-					WatchSessionManager.shared.sendNodesToWatch()
-				} catch {
-					let nsError = error as NSError
-					Logger.data.error("💥 [Database] Error saving batch node info: \(nsError, privacy: .public)")
+						// Push updated node data to the companion Watch app
+						WatchSessionManager.shared.sendNodesToWatch()
+					} catch {
+						let nsError = error as NSError
+						Logger.data.error("💥 [Database] Error saving batch node info: \(nsError, privacy: .public)")
+					}
 				}
 				
 			default:
@@ -895,7 +1363,19 @@ class AccessoryManager: ObservableObject, MqttClientProxyManagerDelegate {
 			if state == .subscribed {
 				Task { try? await sendWantConfig() }
 			}
-			
+
+		case .displayFrame(let chunk):
+			displayMirror.handle(chunk)
+
+		case .displayPalette(let chunk):
+			displayMirror.handle(chunk)
+
+		case .lockdownStatus(let status):
+			// MESHTASTIC_LOCKDOWN-hardened firmware reports state after config_complete_id
+			// (and again in response to each LockdownAuth admin command). Route to the
+			// coordinator, which owns the per-connection state machine + passphrase cache.
+			lockdownCoordinator?.handle(status)
+
 		default:
 			Logger.transport.error("Unknown FromRadio variant: \(decodedInfo.payloadVariant.debugDescription)")
 		}
@@ -906,6 +1386,16 @@ class AccessoryManager: ObservableObject, MqttClientProxyManagerDelegate {
 extension AccessoryManager {
 	var connectedVersion: String? {
 		return activeConnection?.device.firmwareVersion
+	}
+
+	/// The connected radio's `MyNodeInfo.device_id`, which is what backups are keyed on. Nil before
+	/// MyInfo lands, and for a radio whose firmware reports none.
+	var connectedDeviceId: Data? {
+		guard let connectedNodeNum = activeDeviceNum else { return nil }
+		let descriptor = FetchDescriptor<MyInfoEntity>(
+			predicate: #Predicate { $0.myNodeNum == connectedNodeNum }
+		)
+		return try? context.fetch(descriptor).first?.deviceId
 	}
 
 	var connectedDeviceRole: DeviceRoles? {
@@ -948,15 +1438,85 @@ extension AccessoryManager {
 	/// ATAK_PLUGIN port (72) with the original `TAKPacket` schema, which only
 	/// supports PLI and GeoChat (no shapes, markers, routes, etc.).
 	///
-	/// Returns `true` when the firmware version is unknown (radio not yet
-	/// handshook) since v2 is now the predominant firmware in the field.
 	var supportsTAKv2: Bool {
+		Self.isTAKv2Supported(firmwareVersion: connectedVersion)
+	}
+
+	/// Whether the connected radio reports NodeInfo.heard_on_current_lora (firmware 2.8.1+).
+	var reportsHeardOnCurrentLora: Bool {
+		Self.reportsHeardOnCurrentLora(firmwareVersion: connectedVersion)
+	}
+
+	/// Strict on purpose: unlike `checkIsVersionSupported`, an unknown version is false. Older firmware
+	/// never sends the field, so reading it there would mark every node unheard.
+	nonisolated static func reportsHeardOnCurrentLora(firmwareVersion: String?) -> Bool {
+		guard let firmwareVersion else { return false }
+		let parts = firmwareVersion.split(separator: ".").prefix(3).map { Int($0) }
+		guard parts.count == 3, let major = parts[0], let minor = parts[1], let patch = parts[2] else {
+			return false
+		}
+		return (major, minor, patch) >= (2, 8, 1)
+	}
+
+	static func isTAKv2Supported(firmwareVersion: String?) -> Bool {
+		guard let firmwareVersion else {
+			return false
+		}
+
+		let components = firmwareVersion.split(separator: ".", omittingEmptySubsequences: false)
+		let decimalDigits = CharacterSet(charactersIn: "0123456789")
+		guard (3...4).contains(components.count),
+			  components.prefix(3).allSatisfy({
+				  !$0.isEmpty && $0.unicodeScalars.allSatisfy { decimalDigits.contains($0) }
+			  }),
+			  let major = Int(components[0]),
+			  let minor = Int(components[1]),
+			  let patch = Int(components[2]) else {
+			return false
+		}
+		if components.count == 4 {
+			let hexDigits = CharacterSet(charactersIn: "0123456789abcdefABCDEF")
+			guard !components[3].isEmpty,
+				  components[3].unicodeScalars.allSatisfy(hexDigits.contains) else {
+				return false
+			}
+		}
+
+		return major > 2 || (major == 2 && (minor > 8 || (minor == 8 && patch >= 0)))
+	}
+
+	/// The Status Message module (`ModuleConfig.StatusMessageConfig` + the
+	/// `NODE_STATUS_APP` broadcast) ships in firmware 2.8.0 (design#115). Gate the editor on
+	/// it so we don't expose a broken/empty config screen on a *known* older firmware.
+	/// `checkIsVersionSupported` is intentionally permissive when the version is unknown
+	/// (first-launch / reconnect window) — matching every other capability gate here — so the
+	/// editor still appears until the radio reports a confirmed sub-2.8.0 version.
+	var supportsStatusMessage: Bool {
 		checkIsVersionSupported(forVersion: "2.8.0")
 	}
 
-	/// StatusMessage module was introduced in firmware 2.6.0.
-	var supportsStatusMessage: Bool {
-		checkIsVersionSupported(forVersion: "2.6.0")
+	/// Whether a LoRa config save lands without dropping the connection.
+	///
+	/// Firmware 2.8 applies every LoRa change live (firmware #9962). Before that, `set_config(lora)`
+	/// skipped the reboot only when no radio field actually changed, which a real edit never
+	/// satisfies.
+	///
+	/// Deliberately conservative where the other gates here are permissive, and read from the live
+	/// connection only. `UserDefaults.firmwareVersion` is global rather than per radio, so falling
+	/// back to it right after switching radios answers for the *previous* radio — and assuming
+	/// "no reboot" on the wrong radio is the direction that hurts: it warns nobody before a reboot
+	/// they did not expect, and turns a real post-save failure into a shrug. No live version means
+	/// assume it may reboot, which merely restores the old forgiving behavior for that window.
+	var appliesLoRaConfigWithoutReboot: Bool {
+		Self.appliesLoRaConfigWithoutReboot(liveVersion: connectedVersion)
+	}
+
+	/// Pure core of the gate, split out so tests exercise the decision without a live connection
+	/// or the global stored version.
+	nonisolated static func appliesLoRaConfigWithoutReboot(liveVersion: String?) -> Bool {
+		guard let liveVersion, !liveVersion.isEmpty else { return false }
+		let comparison = "2.8.0".compare(liveVersion, options: .numeric)
+		return comparison == .orderedAscending || comparison == .orderedSame
 	}
 }
 
@@ -1030,6 +1590,81 @@ extension AccessoryManager {
 				Logger.transport.info("[AccessoryManager] Previosuly in the background but not scanning, starting scanning again")
 				self.startDiscovery()
 			}
+		}
+	}
+}
+
+// MARK: - Passive beacon listen (FR-015 / contract C7)
+
+extension AccessoryManager {
+
+	/// Persist a `MESH_BEACON_APP` beacon heard outside an active scan as a session-less
+	/// `DiscoveredBeaconEntity` (session / presetResult nil). Ignores beacons from the connected
+	/// node itself and de-dupes against a recent identical capture (same node + channel within a
+	/// short window) so a beacon broadcast repeatedly doesn't spam the list.
+	func ingestPassiveBeacon(_ beacon: MeshBeacon, packet: MeshPacket) {
+		let fromNodeNum = Int64(packet.from)
+
+		// Ignore self-beacons (FR-001/FR-002).
+		let connectedNodeNum = Int64(UserDefaults.preferredPeripheralNum)
+		guard fromNodeNum != connectedNodeNum else { return }
+
+		// FR-015: only capture passive beacons when the connected node is configured to listen
+		// (MeshBeaconConfig FLAG_LISTEN_ENABLED). Without the config synced, or with listening off,
+		// we don't store — this is in addition to the "no active scan" gate at the call site.
+		let listenFlags = getNodeInfo(id: connectedNodeNum, context: context)?.meshBeaconConfig?.flags ?? 0
+		guard MeshBeaconFlags.has(listenFlags, MeshBeaconFlags.listenEnabled) else {
+			Logger.mesh.debug("📡 [Beacon] Passive beacon ignored — listening not enabled on connected node")
+			return
+		}
+
+		let hasCustomChannel = beacon.hasOfferChannel && !beacon.offerChannel.name.isEmpty
+		let channelName = hasCustomChannel ? beacon.offerChannel.name : ""
+
+		// De-dupe: skip if we already stored a session-less beacon from this node + channel within the
+		// last 5 minutes. (The session-less check is done in memory to avoid a relationship predicate.)
+		let cutoff = Date().addingTimeInterval(-300)
+		let descriptor = FetchDescriptor<DiscoveredBeaconEntity>(
+			predicate: #Predicate { entity in
+				entity.nodeNum == fromNodeNum
+				&& entity.offerChannelName == channelName
+				&& entity.timestamp > cutoff
+			}
+		)
+		if let existing = try? context.fetch(descriptor),
+		   existing.contains(where: { $0.session == nil }) {
+			return
+		}
+
+		let entity = DiscoveredBeaconEntity()
+		entity.nodeNum = fromNodeNum
+		entity.message = beacon.message
+		entity.offerRegion = beacon.offerRegion != .unset ? beacon.offerRegion.rawValue : 0
+		entity.offerPreset = beacon.hasOfferPreset ? beacon.offerPreset.rawValue : -1
+		entity.hasOfferChannel = hasCustomChannel
+		entity.offerChannelName = channelName
+		entity.offerChannelPSK = hasCustomChannel ? beacon.offerChannel.psk : Data()
+		// Same as the scan path: zero means the beacon didn't pin a slot.
+		entity.offerFrequencySlot = beacon.hasOfferFrequencySlot ? Int(beacon.offerFrequencySlot) : 0
+		entity.snr = packet.rxSnr
+		entity.rssi = Int(packet.rxRssi)
+		entity.timestamp = Date()
+		entity.heardOnPresetName = ""
+		// Session-less: heard passively, not during a scan.
+		entity.session = nil
+		entity.presetResult = nil
+
+		if let knownNode = getNodeInfo(id: fromNodeNum, context: context) {
+			entity.shortName = knownNode.user?.shortName ?? ""
+			entity.longName = knownNode.user?.longName ?? ""
+		}
+
+		context.insert(entity)
+		do {
+			try context.save()
+			Logger.mesh.info("📡 [Beacon] Passively captured beacon from \(packet.from.toHex(), privacy: .public) — customChannel \(hasCustomChannel, privacy: .public)")
+		} catch {
+			Logger.data.error("🚫 Failed to persist passive beacon: \(error.localizedDescription, privacy: .public)")
 		}
 	}
 }

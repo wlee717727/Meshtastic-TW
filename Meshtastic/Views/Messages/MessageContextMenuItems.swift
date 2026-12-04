@@ -25,27 +25,36 @@ struct MessageContextMenuItems: View {
 			if message.pkiEncrypted {
 				Label("Encrypted", systemImage: "lock")
 			}
-			Text("Channel") + Text(": \(message.channel)")
+			if message.xeddsaSigned {
+				Label("Signed · verified", systemImage: "checkmark.shield.fill")
+			}
+			if !tapBackDestination.isArchived {
+				Text("Channel") + Text(": \(message.channel)")
+			}
 		}
 		.onAppear {
-			DispatchQueue.global(qos: .userInitiated).async {
-				let result = message.relayDisplay()
-				DispatchQueue.main.async {
-					relayDisplay = result
+			// relayDisplay() is @MainActor and reads the shared main ModelContext plus
+			// SwiftData @Model relationships, none of which are thread-safe. The previous
+			// DispatchQueue.global hop ran it on background threads — concurrently across
+			// every visible message's context menu — which corrupted the SwiftData object
+			// graph and aborted with a double-free (SIGABRT in libmalloc). onAppear already
+			// runs on the main actor, so call it directly on the right queue.
+			relayDisplay = message.relayDisplay()
+		}
+
+		// An archived conversation can't be sent to. Copy, details and delete below still apply.
+		if !tapBackDestination.isArchived {
+			Button("Tapback") {
+				// The context menu needs a moment to dismiss before the focus state can be changed.
+				DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+					onTapback()
 				}
 			}
-		}
 
-		Button("Tapback") {
-			// The context menu needs a moment to dismiss before the focus state can be changed.
-			DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-				onTapback()
+			Button(action: onReply) {
+				Text("Reply")
+				Image(systemName: "arrowshape.turn.up.left")
 			}
-		}
-
-		Button(action: onReply) {
-			Text("Reply")
-			Image(systemName: "arrowshape.turn.up.left")
 		}
 
 		if canTranslate {
@@ -87,6 +96,10 @@ struct MessageContextMenuItems: View {
 					.foregroundColor(.gray)
 			}
 
+			if message.xeddsaSigned {
+				Text("Verified with the sender's key.")
+			}
+
 			if let relayDisplay {
 				let prefix = message.realACK ? "Ack Relay: " : "Relay: "
 				Text(prefix + relayDisplay)
@@ -107,16 +120,11 @@ struct MessageContextMenuItems: View {
 			if message.relays != 0 && message.realACK == false {
 				Text("Relayed by \(message.relays) \(message.relays == 1 ? "node" : "nodes")")
 			}
-			if isCurrentUser && message.receivedACK {
-				VStack {
-					Text("Received Ack: \(message.receivedACK ? "✔️" : "")")
-					Text("Recipient Ack: \(message.realACK ? "✔️" : "")")
-				}
-			} else if isCurrentUser && message.ackError == 0 {
-				Text("Waiting")
-			} else if isCurrentUser && message.ackError > 0 {
-				let ackErrorVal = RoutingError(rawValue: Int(message.ackError))
-				Text("\(ackErrorVal?.display ?? "Empty Ack Error")")
+			if isCurrentUser {
+				let status = message.deliveryStatus(isDirectMessage: tapBackDestination.isDirectMessage)
+				Text(status.text)
+					.fixedSize(horizontal: false, vertical: true)
+				Text(status.detail)
 					.fixedSize(horizontal: false, vertical: true)
 			}
 
@@ -148,6 +156,11 @@ struct MessageContextMenuItems: View {
 }
 
 private extension MessageDestination {
+	var isDirectMessage: Bool {
+		if case .user = self { return true }
+		return false
+	}
+
 	var persistentModel: any PersistentModel {
 		switch self {
 		case let .user(user): return user

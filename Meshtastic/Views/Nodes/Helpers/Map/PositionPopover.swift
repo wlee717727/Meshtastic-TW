@@ -27,12 +27,14 @@ struct PositionPopover: View {
 			VStack {
 				HStack {
 					CircleText(text: position.nodePosition?.user?.shortName ?? "?", color: Color(nodeColor), circleSize: 65)
-					Text(position.nodePosition?.user?.longName ?? "Unknown")
+					Text(position.nodePosition?.user?.localLongName ?? "Unknown")
 						.font(.largeTitle)
 				}
 				Divider()
 				HStack(alignment: .center) {
 					VStack(alignment: .leading) {
+						// No heading on visionOS, so the compass would never turn.
+						#if !os(visionOS)
 						if position.isPreciseLocation {
 							Button {
 								navigateToCompass = true
@@ -47,6 +49,7 @@ struct PositionPopover: View {
 							}
 							.padding(.bottom, 5)
 						}
+						#endif
 						
 						/// Time
 						Label {
@@ -111,19 +114,6 @@ struct PositionPopover: View {
 						}
 						.padding(.bottom, 5)
 						let pf = PositionFlags(rawValue: Int(position.nodePosition?.metadata?.positionFlags ?? 3))
-						/// Sats in view
-						if pf.contains(.Satsinview) {
-							Label {
-								Text("Sats in view: \(String(position.satsInView))")
-									.foregroundColor(.primary)
-									.font(idiom == .phone ? .callout : .body)
-							} icon: {
-								Image(systemName: "sparkles")
-									.symbolRenderingMode(.hierarchical)
-									.frame(width: 35)
-							}
-							.padding(.bottom, 5)
-						}
 						/// Sequence Number
 						if pf.contains(.SeqNo) {
 							Label {
@@ -234,7 +224,7 @@ struct PositionPopover: View {
 			.navigationDestination(isPresented: $navigateToCompass) {
 				CompassView(
 					waypointLocation: position.nodeCoordinate ?? LocationsHandler.DefaultLocation,
-					waypointLongName: position.nodePosition?.user?.longName ?? "Unknown node",
+					waypointLongName: position.nodePosition?.user?.localLongName ?? "Unknown node",
 					waypointShortName: position.nodePosition?.user?.shortName ?? "???",
 					color: {
 					if let num = position.nodePosition?.user?.num, num != 0 {

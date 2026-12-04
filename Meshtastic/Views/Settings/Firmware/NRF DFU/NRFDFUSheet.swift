@@ -6,142 +6,158 @@
 //
 
 import SwiftUI
+import OSLog
 
 struct NRFDFUSheet: View {
+	@Environment(\.firmwareUpdateRadio) private var radio
 	@Environment(\.dismiss) var dismiss
 	@EnvironmentObject var accessoryManager: AccessoryManager
-	@State var showWarningAlert = true
 	@StateObject private var dfuViewModel = DFUViewModel()
-	
+	/// The update being reported to Datadog; a retry starts a new one.
+	@State private var attempt: FirmwareFlashAttempt?
+	/// Held so closing the sheet while it's still reaching the radio cancels the start.
+	@State private var startTask: Task<Void, Never>?
+
 	let firmwareToFlash: URL
-	
+	/// Set when the radio's bootloader may not take a Bluetooth update. The firmware update is
+	/// still tried first, since it's the less risky step and firmware 2.8.3 and later reports the
+	/// bootloader; only if the radio then doesn't go into update mode is the bootloader offered.
+	var bootloaderAdvice: BootloaderAdvice?
+	/// The board's PlatformIO target, for opening the bootloader upgrade.
+	var platformioTarget: String?
+
+	@State private var showBootloaderUpgrade = false
+
 	var body: some View {
-		VStack {
-			if showWarningAlert {
-				UpdateWarningSheet(
-					onDismiss: { dismiss() },
-					onAccept: { showWarningAlert = false }
-				)
-			} else {
-				VStack(spacing: 20.0) {
-					Text("Nordic DFU Update")
-						.font(.title2.bold())
-
-					Text("DFU Firmware Update")
-						.font(.headline)
-
-					Text("Please do not leave this screen until this process is complete.")
-						.multilineTextAlignment(.center)
-						.padding()
-
-					CircularProgressView(progress: dfuViewModel.progress, isIndeterminate: (self.dfuViewModel.state == .starting), size: 225.0, subtitleText: dfuViewModel.statusMessage)
-
-					Group {
-						switch dfuViewModel.state {
-						case .idle:
-							Button("Begin Update") {
-								Task {
-									if let connection = accessoryManager.activeConnection?.connection as? BLEConnection {
-										let peripheral = await connection.peripheral
-										dfuViewModel.startDFU(peripheral: peripheral, zipFileUrl: firmwareToFlash)
-									}
-								}
-							}
-							.controlSize(.large)
-							.frame(maxWidth: .infinity)
-							.cornerRadius(10)
-							.buttonStyle(.borderedProminent)
-
-						case .uploading, .starting, .success:
-							Text(dfuViewModel.rotatingMessage)
-								.multilineTextAlignment(.center)
-								.padding(.horizontal)
-						case .error(let message):
-							Text("Error: \(message)")
-						}
-					}.frame(minHeight: 250.0)
+		FirmwareUpdateView(
+			stage: stage,
+			progress: dfuViewModel.progress,
+			detail: dfuViewModel.statusMessage,
+			isStartDisabled: !(accessoryManager.activeConnection?.connection is BLEConnection),
+			onStart: { startTask = Task { await startUpdate() } },
+			onRetry: {
+				if dfuViewModel.canRetry {
+					accessoryManager.otaInProgress = true
+					accessoryManager.shouldAutomaticallyConnectToPreferredPeripheralAfterError = false
+					accessoryManager.stopDiscovery()
+					attempt = FirmwareFlashAttempt(radio: radio, method: .nordicDFU)
+					dfuViewModel.retry()
+				} else {
+					startTask = Task { await startUpdate() }
 				}
+			},
+			onDismiss: {
+				if stage.isUnderWay {
+					Task { await stopUpdate() }
+				} else {
+					dismiss()
+				}
+			},
+			// Only blame the bootloader when it isn't known to be current.
+			failureNotice: dfuViewModel.failedBeforeTransfer && bootloaderAdvice != nil ? .didNotEnterUpdateMode : nil,
+			onUpgradeBootloader: bootloaderAdvice != nil && platformioTarget != nil ? { showBootloaderUpgrade = true } : nil
+		)
+		.hostedSheet(isPresented: $showBootloaderUpgrade) {
+			if let platformioTarget {
+				BootloaderUpgradeView(platformioTarget: platformioTarget)
+					.environment(\.firmwareUpdateRadio, radio?.withoutFirmware)
 			}
 		}
-		.overlay(alignment: .topLeading) {
-			Button {
-				dismiss()
-			} label: {
-				Image(systemName: "xmark.circle.fill")
-					.font(.title)
-					.symbolRenderingMode(.palette)
-					.foregroundStyle(.white, Color(.systemGray3))
+		.onChange(of: dfuViewModel.state) { _, state in
+			switch state {
+			case .success:
+				attempt?.succeeded()
+			case .error(let message):
+				if dfuViewModel.didAbort {
+					attempt?.cancelled(percentDone: dfuViewModel.progress)
+				} else {
+					attempt?.failed(errorClass: dfuViewModel.lastErrorClass ?? "DFUError", message: message, percentDone: dfuViewModel.progress)
+				}
+			default:
+				break
 			}
-			.buttonStyle(.plain)
-			.padding()
-			.disabled([.starting, .uploading].contains(dfuViewModel.state))
-			.opacity([.starting, .uploading].contains(dfuViewModel.state) ? 0.3 : 1.0)
 		}
-		.interactiveDismissDisabled(true)
+		.onDisappear {
+			// Closed while the update was still going.
+			attempt?.cancelled(percentDone: dfuViewModel.progress)
+			startTask?.cancel()
+			startTask = nil
+			if accessoryManager.otaInProgress {
+				restoreDiscovery()
+			}
+		}
+	}
+
+	private var stage: FirmwareUpdateStage {
+		switch dfuViewModel.state {
+		case .idle:
+			return .ready
+		case .starting:
+			return .preparing
+		case .uploading:
+			if dfuViewModel.isRestarting { return .restarting }
+			// The library reports uploading from the moment it starts, before the radio has
+			// restarted into its bootloader; nothing has gone across until progress moves.
+			return dfuViewModel.progress > 0 ? .sending : .preparing
+		case .success:
+			return .done
+		case .error:
+			return .failed
+		}
+	}
+
+	private func startUpdate() async {
+		guard let connection = accessoryManager.activeConnection?.connection as? BLEConnection else {
+			Logger.services.error("NRF DFU: no active BLE connection, cannot start")
+			return
+		}
+		let peripheral = await connection.peripheral
+		// Closed while reaching the radio: don't claim it or start an update nobody can see.
+		guard !Task.isCancelled else {
+			Logger.services.info("NRF DFU: start cancelled, the sheet was closed")
+			return
+		}
+		// The DFU library reboots the radio into the bootloader and reconnects to it on its
+		// own. Stop scanning and auto-connect first or the app grabs the device out from under it.
+		accessoryManager.otaInProgress = true
+		accessoryManager.shouldAutomaticallyConnectToPreferredPeripheralAfterError = false
+		accessoryManager.stopDiscovery()
+		Logger.services.info("NRF DFU: handing the radio to the DFU library")
+		attempt = FirmwareFlashAttempt(radio: radio, method: .nordicDFU)
+		dfuViewModel.startDFU(peripheral: peripheral, zipFileUrl: firmwareToFlash)
+	}
+
+	/// Abort, then wait for the library to confirm before handing the radio back: restarting
+	/// discovery while NordicDFU still owns the peripheral lets auto-connect grab it out from
+	/// under the abort. Bounded, because an abort that never confirms must not leave the app
+	/// unable to find the radio again.
+	private func stopUpdate() async {
+		dfuViewModel.abort()
+		let deadline = Date().addingTimeInterval(3)
+		while !dfuViewModel.didAbort && Date() < deadline {
+			try? await Task.sleep(for: .milliseconds(100))
+		}
+		if !dfuViewModel.didAbort {
+			Logger.services.error("NRF DFU: abort was not confirmed, handing the radio back anyway")
+		}
+		if accessoryManager.otaInProgress {
+			restoreDiscovery()
+		}
+		dismiss()
+	}
+
+	/// Give the radio back to the app once DFU is finished: restart discovery and
+	/// let auto-connect pick the device up when it reboots into the new firmware.
+	private func restoreDiscovery() {
+		Logger.services.info("NRF DFU: restoring discovery")
+		accessoryManager.otaInProgress = false
+		accessoryManager.userRequestedConnectionCancellation = false
+		accessoryManager.shouldAutomaticallyConnectToPreferredPeripheralAfterError = true
+		accessoryManager.startDiscovery()
 	}
 }
 
-private struct UpdateWarningSheet: View {
-	let onDismiss: () -> Void
-	let onAccept: () -> Void
-
-	var body: some View {
-		VStack(spacing: 16) {
-			Text("Update Warning")
-				.font(.title.bold())
-				.multilineTextAlignment(.center)
-				.padding(.top, 24)
-
-			Text("You are about to flash new firmware to your device. This process carries risks. Unsuccessful updates may fail and in some cases require re-flashing the bootloader.")
-				.font(.callout)
-				.fixedSize(horizontal: false, vertical: true)
-				.multilineTextAlignment(.center)
-				.padding(.horizontal)
-
-			VStack(alignment: .leading, spacing: 6) {
-				Label("Ensure your device is charged.", systemImage: "battery.75percent")
-				Label("Connect your device to a stable power supply.", systemImage: "powerplug.fill")
-				Label("Keep the device close to your phone.", systemImage: "antenna.radiowaves.left.and.right")
-				Label("Do not close the app during the update.", systemImage: "xmark.app")
-				Label("Verify you have selected the correct firmware.", systemImage: "checkmark.shield")
-			}
-			.font(.caption)
-			.fixedSize(horizontal: false, vertical: true)
-			.foregroundStyle(.secondary)
-			.padding(.horizontal)
-
-			Text("Note: This will temporarily disconnect your device during the update.")
-				.font(.caption)
-				.fixedSize(horizontal: false, vertical: true)
-				.foregroundStyle(.secondary)
-				.multilineTextAlignment(.center)
-				.padding(.horizontal)
-
-			Spacer()
-
-			VStack(spacing: 10) {
-				Button(role: .destructive) {
-					onAccept()
-				} label: {
-					Text("I Know What I\'m Doing")
-						.frame(maxWidth: .infinity)
-				}
-				.buttonStyle(.borderedProminent)
-				.tint(.red)
-				.controlSize(.large)
-
-				Button {
-					onDismiss()
-				} label: {
-					Text("Not Now")
-						.frame(maxWidth: .infinity)
-				}
-				.buttonStyle(.bordered)
-				.controlSize(.large)
-			}
-			.padding(.horizontal)
-			.padding(.bottom, 24)
-		}
-		.padding(.top)
-	}
+#Preview {
+	NRFDFUSheet(firmwareToFlash: URL(fileURLWithPath: "/tmp/firmware-nrf52840.zip"))
+		.environmentObject(AccessoryManager.shared)
 }

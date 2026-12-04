@@ -22,7 +22,7 @@ extension MetricsColumnList {
 				minWidth: 30, maxWidth: 45,
 				tableBody: { _, temp in
 					temp.map {
-						Text($0.formattedTemperature())
+						Text($0.formattedTemperature(fractionDigits: 1))
 					} ?? Text(verbatim: Constants.nilValueIndicator)
 				}),
 
@@ -48,7 +48,7 @@ extension MetricsColumnList {
 				minWidth: 30, maxWidth: 45,
 				tableBody: { _, dewPoint in
 					dewPoint.map {
-						Text("\($0.formattedTemperature())")
+						Text("\($0.formattedTemperature(fractionDigits: 1))")
 					} ?? Text(verbatim: Constants.nilValueIndicator)
 				}),
 			
@@ -60,15 +60,15 @@ extension MetricsColumnList {
 				abbreviatedName: "Bar",
 				minWidth: 30, maxWidth: 50,
 				tableBody: { _, pressure in
-					pressure.map {
-						if UIDevice.current.userInterfaceIdiom == .pad || UIDevice.current.userInterfaceIdiom == .mac {
-							// Text("\(String(format: "%.1f hPa", $0))")
-							Text(Measurement(value: Double($0), unit: UnitPressure.hectopascals), format: .measurement(width: .abbreviated, numberFormatStyle: .number.grouping(.never).precision(.fractionLength(1))))
-						} else {
-							// Text("\(String(format: "%.1f", $0))")
-							Text($0, format: .number.grouping(.never).precision(.fractionLength(1)))
+					if let pressure {
+						MetricsColumnWidth {
+							Text(Measurement(value: Double(pressure), unit: UnitPressure.hectopascals), format: .measurement(width: .abbreviated, numberFormatStyle: .number.grouping(.never).precision(.fractionLength(1))))
+						} compact: {
+							Text(pressure, format: .number.grouping(.never).precision(.fractionLength(1)))
 						}
-					} ?? Text(verbatim: Constants.nilValueIndicator)
+					} else {
+						Text(verbatim: Constants.nilValueIndicator)
+					}
 				}),
 
 			// Indoor Air Quality Series Configuration
@@ -148,13 +148,15 @@ extension MetricsColumnList {
 				minWidth: 30, maxWidth: 50,
 				visible: false,
 				tableBody: { _, radiation in
-					radiation.map {
-						if UIDevice.current.userInterfaceIdiom == .pad || UIDevice.current.userInterfaceIdiom == .mac {
-							Text(verbatim: "\($0.formatted(.number.grouping(.never).precision(.fractionLength(1)))) µR/h")
-						} else {
-							Text("\($0.formatted(.number.grouping(.never).precision(.fractionLength(1))))")
+					if let radiation {
+						MetricsColumnWidth {
+							Text(verbatim: "\(radiation.formatted(.number.grouping(.never).precision(.fractionLength(1)))) µR/h")
+						} compact: {
+							Text("\(radiation.formatted(.number.grouping(.never).precision(.fractionLength(1))))")
 						}
-					} ?? Text(Constants.nilValueIndicator)
+					} else {
+						Text(Constants.nilValueIndicator)
+					}
 				}),
 
 			// Wind Direction Series Configuration
@@ -177,9 +179,9 @@ extension MetricsColumnList {
 									.scaleEffect(0.9, anchor: .center)
 									.rotationEffect(.degrees(wind))
 									.foregroundStyle(.blue)
-								if UIDevice.current.userInterfaceIdiom == .pad || UIDevice.current.userInterfaceIdiom == .mac {
+								MetricsColumnWidth {
 									Text(cardinalValue(from: wind))
-								} else {
+								} compact: {
 									Text(abbreviatedCardinalValue(from: wind))
 								}
 							}
@@ -199,14 +201,16 @@ extension MetricsColumnList {
 				visible: false,
 				tableBody: { _, speed in
 					speed.map {
+						// Converted as the chart is, so the two agree (design#53 requirement 2).
 						let windSpeed = Measurement(
-							value: Double($0), unit: UnitSpeed.metersPerSecond)
+							value: Double(MetricsLocaleUnits.windSpeed(fromMetersPerSecond: $0)), unit: MetricsLocaleUnits.windSpeed)
 						return Text(
 							windSpeed.formatted(
 								.measurement(
 									width: .abbreviated,
+									usage: .asProvided,
 									numberFormatStyle: .number.grouping(.never)
-													.precision(.fractionLength(0))))
+													.precision(.fractionLength(1))))
 						)
 					} ?? Text(verbatim: Constants.nilValueIndicator)
 				}),
@@ -222,14 +226,15 @@ extension MetricsColumnList {
 				tableBody: { _, rainfall in
 					rainfall.map {
 						let rain = Measurement(
-							value: Double($0), unit: UnitLength.millimeters)
+							value: Double(MetricsLocaleUnits.length(fromMillimeters: $0)), unit: MetricsLocaleUnits.length)
 						return Text(
 							rain.formatted(
 								.measurement(
 									width: .abbreviated,
+									usage: .asProvided,
 									numberFormatStyle: .number.grouping(.never)
 										.precision(
-										.fractionLength(0))))
+										.fractionLength(1))))
 						)
 					} ?? Text(Constants.nilValueIndicator)
 				}),
@@ -244,14 +249,15 @@ extension MetricsColumnList {
 				tableBody: { _, rainfall in
 					rainfall.map {
 						let rain = Measurement(
-							value: Double($0), unit: UnitLength.millimeters)
+							value: Double(MetricsLocaleUnits.length(fromMillimeters: $0)), unit: MetricsLocaleUnits.length)
 						return Text(
 							rain.formatted(
 								.measurement(
 									width: .abbreviated,
+									usage: .asProvided,
 									numberFormatStyle: .number.grouping(.never)
 										.precision(
-										.fractionLength(0))))
+										.fractionLength(1))))
 						)
 					} ?? Text(Constants.nilValueIndicator)
 				}),
@@ -325,13 +331,15 @@ extension MetricsColumnList {
 				minWidth: 30, maxWidth: 50,
 				visible: false,
 				tableBody: { _, moisture in
-					moisture.map {
-						if UIDevice.current.userInterfaceIdiom == .pad || UIDevice.current.userInterfaceIdiom == .mac {
-							Text("\($0.formatted(.number.grouping(.never).precision(.fractionLength(0))))%")
-						} else {
-							Text("\($0.formatted(.number.grouping(.never).precision(.fractionLength(0))))")
+					if let moisture {
+						MetricsColumnWidth {
+							Text("\(moisture.formatted(.number.grouping(.never).precision(.fractionLength(0))))%")
+						} compact: {
+							Text("\(moisture.formatted(.number.grouping(.never).precision(.fractionLength(0))))")
 						}
-					} ?? Text(Constants.nilValueIndicator)
+					} else {
+						Text(Constants.nilValueIndicator)
+					}
 				}),
 
 			// Timestamp Series Configuration -- for use in table only

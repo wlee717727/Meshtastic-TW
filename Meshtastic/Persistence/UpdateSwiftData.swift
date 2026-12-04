@@ -5,6 +5,7 @@
 //  Copyright(c) Garth Vander Houwen 10/3/22.
 
 @preconcurrency import SwiftData
+import CoreLocation
 import MeshtasticProtobufs
 import OSLog
 
@@ -44,6 +45,8 @@ extension MeshPackets {
 				return false
 			}
 			let deletedNodes = staleNodes.count
+			TelemetryEntity.deleteAll(forNodes: staleNodes.map(\.num), in: modelContext)
+			NeighborLinkEntity.deleteAll(forNodes: staleNodes.map(\.num), in: modelContext)
 			for node in staleNodes {
 				modelContext.delete(node)
 			}
@@ -99,9 +102,11 @@ extension MeshPackets {
 		)
 		descriptor.fetchLimit = 1
 		do {
-			if let node = try modelContext.fetch(descriptor).first {
-				let toDelete = node.telemetries.filter { $0.metricsType == metricsType }
-				for entity in toDelete {
+			if try modelContext.fetch(descriptor).first != nil {
+				let telemetryDescriptor = FetchDescriptor<TelemetryEntity>(
+					predicate: TelemetryEntity.predicate(forNode: num, metricsType: metricsType)
+				)
+				for entity in try modelContext.fetch(telemetryDescriptor) {
 					modelContext.delete(entity)
 				}
 				try modelContext.save()
@@ -131,106 +136,137 @@ extension MeshPackets {
 		}
 	}
 	
-	public func deleteUserMessages(user: UserEntity) {
-		let messages = (user.sentMessages ?? []) + (user.receivedMessages ?? [])
-		let filtered = messages.filter { msg in
-			msg.toUser != nil && msg.fromUser != nil && !msg.isEmoji && !msg.admin && msg.portNum != 10
-		}
-		for object in filtered {
-			modelContext.delete(object)
-		}
+	public func deleteUserMessages(userNum: Int64) {
+		// Fetch in this actor's OWN ModelContext (mirrors deleteChannelMessages and the DM message
+		// list's own query), keyed on the scalar `num`. The previous version read
+		// `user.sentMessages`/`receivedMessages` off a UserEntity handed in from the view's context:
+		// across the actor/context boundary those relationships resolved empty, and deleting
+		// foreign-context objects through this context was a no-op — so deleting a DM did nothing.
+		// Keep only the selective OR in the #Predicate: the full five-term compound (two
+		// optional-chained comparisons + three scalar tests) blows the #Predicate macro's
+		// type-check budget — the same limit documented in UserMessageList's ACK counts.
+		// The scalar screens run in-memory over the (small) single-conversation result.
+		let descriptor = FetchDescriptor<MessageEntity>(
+			predicate: #Predicate<MessageEntity> { msg in
+				msg.fromUser?.num == userNum || msg.toUser?.num == userNum
+			}
+		)
 		do {
+			let objects = try modelContext.fetch(descriptor).filter { msg in
+				msg.toUser != nil && msg.isEmoji == false && msg.admin == false && msg.portNum != 10
+			}
+			for object in objects {
+				modelContext.delete(object)
+			}
 			try modelContext.save()
 		} catch {
 			Logger.data.error("💥 [MessageEntity] Error deleting user messages: \(error.localizedDescription, privacy: .public)")
 		}
 	}
 	
-	public func clearDatabase(includeRoutes: Bool, preserveFavorites: Bool = false) {
-		// Delete entities that are on the inverse side of many-to-many relationships first to avoid
-		// constraint trigger violations. A batch `delete(model:)` alone trips the mandatory MTM
-		// nullify inverse between DeviceHardwareEntity.tags and DeviceHardwareTagEntity.devices, so
-		// first sever the relationship from the owning side and save before deleting the tag/image
-		// entities. Mirrors PersistenceController.clearDatabase.
+	/// Returns true when every delete committed; false when the clear aborted part-way (callers
+	/// that require an empty store — the device-switch and cross-device reset paths — must
+	/// escalate, e.g. destroy and recreate the store, rather than proceed on a half-cleared one).
+	@discardableResult
+	public func clearDatabase(includeRoutes: Bool, preserveFavorites: Bool = false) -> Bool {
+		// Delete + SAVE one model type at a time. SwiftData's batch `delete(model:)` ENQUEUES a
+		// deletion (committed on the next save) and nullifies inverse relationships. Reconciling MANY
+		// types' deletions in a SINGLE trailing save makes SwiftData tear down objects whose inverse
+		// targets were also deleted in the same uncommitted batch, tripping an internal assertion
+		// (`_assertionFailure` in `objectdestroy` → SIGTRAP — the 2.7.15 clearDatabase crash). Saving
+		// after each delete keeps every reconcile against already-committed, consistent state.
+		//
+		// `commit()` THROWS and any failure aborts the whole clear: swallowing a failed save would
+		// leave that type's deletions pending, so the next save would reconcile multiple types at once
+		// and re-create the very multi-type batch this avoids. Mirrors PersistenceController.clearDatabase.
+		func commit() throws {
+			guard modelContext.hasChanges else { return }
+			try modelContext.save()
+		}
+
 		do {
+			// Sever the DeviceHardware relationships from the owning side first: a batch delete
+			// alone trips the mandatory MTM nullify inverse between DeviceHardwareEntity.tags and
+			// DeviceHardwareTagEntity.devices, and likewise batch-deleting the images fails with
+			// "mandatory OTO nullify inverse on DeviceHardwareImageEntity/device" while any device
+			// still references them ("Constraint trigger violation" — which aborted the whole clear
+			// and quietly left EVERY entity in place, the direct cause of one radio's nodes
+			// surviving into another radio's session). Save the severing before the batch deletes.
 			let hardwareDevices = try modelContext.fetch(FetchDescriptor<DeviceHardwareEntity>())
 			for device in hardwareDevices {
 				device.tags.removeAll()
+				device.images.removeAll()
 			}
-			if modelContext.hasChanges {
-				try modelContext.save()
-			}
+			try commit()
 			try modelContext.delete(model: DeviceHardwareTagEntity.self)
+			try commit()
 			try modelContext.delete(model: DeviceHardwareImageEntity.self)
-		} catch {
-			Logger.data.error("\(error.localizedDescription, privacy: .public)")
-		}
+			try commit()
+			// The image/link network pass is throttled (staleDeviceImageLinkInterval); clearing the
+			// rows it populates must also clear that throttle so the next connect's Step 3b restores
+			// them instead of skipping as "refreshed recently". Goes through the throttle rather than
+			// writing the timestamp directly so a pass already in flight is superseded and cannot
+			// re-arm the throttle when it finishes.
+			DeviceImageLinkThrottle.invalidate()
 
-		// Collect favorite node IDs before the delete loop so we can
-		// skip related entities that belong to preserved nodes.
-		var favoriteNodeNums: Set<Int64> = []
-		if preserveFavorites {
-			let favDescriptor = FetchDescriptor<NodeInfoEntity>(
-				predicate: #Predicate<NodeInfoEntity> { $0.favorite == true }
-			)
-			favoriteNodeNums = Set((try? modelContext.fetch(favDescriptor))?.map(\.num) ?? [])
-		}
-
-		let allModels: [any PersistentModel.Type] = MeshtasticSchema.allModels
-		for modelType in allModels {
-			if !includeRoutes && (modelType == RouteEntity.self || modelType == LocationEntity.self) {
-				continue
-			}
-			if modelType == DeviceHardwareTagEntity.self || modelType == DeviceHardwareImageEntity.self {
-				continue // already deleted above
-			}
-			if preserveFavorites && modelType == NodeInfoEntity.self {
-				// Keep favorited nodes so the device and app stay in sync when the
-				// firmware is told to preserve favorites (nodedbReset = true).
-				let descriptor = FetchDescriptor<NodeInfoEntity>(
-					predicate: #Predicate<NodeInfoEntity> { node in
-						node.favorite == false
-					}
+			// Collect favorite node IDs before the delete loop so we can skip related entities that
+			// belong to preserved nodes. If this fetch fails we abort rather than treat the set as
+			// empty — otherwise we'd delete the very favorites we were asked to preserve.
+			var favoriteNodeNums: Set<Int64> = []
+			if preserveFavorites {
+				let favDescriptor = FetchDescriptor<NodeInfoEntity>(
+					predicate: #Predicate<NodeInfoEntity> { $0.favorite == true }
 				)
-				do {
-					let nonFavorites = try modelContext.fetch(descriptor)
-					for node in nonFavorites {
+				favoriteNodeNums = Set(try modelContext.fetch(favDescriptor).map(\.num))
+			}
+
+			for modelType in MeshtasticSchema.allModels {
+				if !includeRoutes && (modelType == RouteEntity.self || modelType == LocationEntity.self) {
+					continue
+				}
+				if modelType == DeviceHardwareTagEntity.self || modelType == DeviceHardwareImageEntity.self {
+					continue // already deleted above
+				}
+				if modelType == EventFirmwareEntity.self {
+					continue // global display cache, not data owned by the connected radio
+				}
+				if preserveFavorites && modelType == NodeInfoEntity.self {
+					// Keep favorited nodes so the device and app stay in sync when the
+					// firmware is told to preserve favorites (nodedbReset = true).
+					let descriptor = FetchDescriptor<NodeInfoEntity>(
+						predicate: #Predicate<NodeInfoEntity> { node in
+							node.favorite == false
+						}
+					)
+					for node in try modelContext.fetch(descriptor) {
 						modelContext.delete(node)
 					}
-				} catch {
-					Logger.data.error("\(error.localizedDescription, privacy: .public)")
+					try commit()
+					continue
 				}
-				continue
-			}
-			if preserveFavorites && modelType == UserEntity.self {
-				// Only delete users not belonging to favorite nodes.
-				do {
-					let allUsers = try modelContext.fetch(FetchDescriptor<UserEntity>())
-					for user in allUsers {
+				if preserveFavorites && modelType == UserEntity.self {
+					// Only delete users not belonging to favorite nodes.
+					for user in try modelContext.fetch(FetchDescriptor<UserEntity>()) {
 						if let userNodeNum = user.userNode?.num, favoriteNodeNums.contains(userNodeNum) {
 							continue
 						}
 						modelContext.delete(user)
 					}
-				} catch {
-					Logger.data.error("\(error.localizedDescription, privacy: .public)")
+					try commit()
+					continue
 				}
-				continue
-			}
-			do {
 				try modelContext.delete(model: modelType)
-			} catch {
-				Logger.data.error("\(error.localizedDescription, privacy: .public)")
+				try commit()
 			}
-		}
-		do {
-			try modelContext.save()
+			return true
 		} catch {
-			Logger.data.error("💥 Failed to save after clearing database: \(error.localizedDescription, privacy: .public)")
+			// Abort before the next type so a failed save can't leave a multi-type batch pending.
+			Logger.data.error("💥 Failed while clearing database, aborted: \(error.localizedDescription, privacy: .public)")
+			return false
 		}
 	}
 	
-	func updateAnyPacketFrom (packet: MeshPacket, activeDeviceNum: Int64) {
+	func updateAnyPacketFrom (packet: MeshPacket, activeDeviceNum: Int64, reportsHeardOnCurrentLora: Bool = false) {
 		// Update NodeInfoEntity for any packet received. This mirrors the firmware's NodeDB::updateFrom, which sniffs ALL received packets and updates the radio's nodeDB with packet.from's:
 		// - last_heard (from rxTime)
 		// - snr
@@ -243,6 +279,12 @@ extension MeshPackets {
 		// Skip routing packets with no rxTime — these are locally-generated implicit ACKs
 		// that don't represent actual RF contact with the remote node.
 		let isImplicitAck = packet.decoded.portnum == .routingApp && packet.rxTime == 0
+		// After a node db download (firmware 2.8+) the radio resends packets it stored earlier. They are
+		// marked as LoRa but carry no RSSI, which every real reception has, and their rxTime is when the
+		// radio last heard the node. They say nothing new about signal, hops or when it was heard.
+		let isReplay = packet.transportMechanism == .transportLora && !packet.hasRxRssi
+		// Signal values only mean something for a packet this radio just received over the air.
+		let isLiveLora = packet.hasRxRssi && !packet.viaMqtt
 		
 		let num = Int64(packet.from)
 		var descriptor = FetchDescriptor<NodeInfoEntity>(
@@ -258,20 +300,32 @@ extension MeshPackets {
 				// Single source of truth for lastHeard on received packets: this runs for
 				// every packet (mirroring firmware NodeDB::updateFrom), so the per-packet
 				// handlers no longer touch lastHeard for remote nodes.
-				if !isImplicitAck {
-					if packet.rxTime > 0 {
-						node.lastHeard = Date(timeIntervalSince1970: TimeInterval(Int64(packet.rxTime)))
-					} else {
-						node.lastHeard = Date()
+				// Never moved backwards: a packet with an older rxTime doesn't make the node heard earlier.
+				// A stored time in the future came from a wrong clock, so any real packet replaces it.
+				if !isImplicitAck && !isReplay {
+					let heard = packet.rxTime > 0 ? Date(timeIntervalSince1970: TimeInterval(Int64(packet.rxTime))) : Date()
+					if node.lastHeard.map({ heard > $0 || $0 > Date() }) ?? true {
+						node.lastHeard = heard
 					}
 				}
 				
-				node.snr = packet.rxSnr
-				node.rssi = packet.rxRssi
+				if isLiveLora {
+					node.snr = packet.rxSnr
+					node.rssi = packet.rxRssi
+				}
 				node.viaMqtt = packet.viaMqtt
+				// Heard over RF just now, so heard on the current settings. Mirrors the firmware, which
+				// sets the flag when it hears the node, so the row clears before the next node db dump.
+				// After a node db download the radio replays stored packets marked as LoRa but without
+				// RSSI, which every real reception has (0 dBm included); those were heard earlier, maybe
+				// on other settings.
+				if reportsHeardOnCurrentLora && !isImplicitAck && !packet.viaMqtt && packet.hasRxRssi {
+					node.heardOnCurrentLora = true
+				}
 				
-				if packet.hopStart != 0 && packet.hopLimit <= packet.hopStart {
-					node.hopsAway = Int32(packet.hopStart - packet.hopLimit)
+				// MQTT packets still count: their hops are to the gateway, as on the radio.
+				if !isReplay && packet.hopStart != 0 && packet.hopLimit <= packet.hopStart {
+					node.hopsAway = Int32(truncatingIfNeeded: packet.hopStart - packet.hopLimit)
 					Logger.data.debug("💾 [updateAnyPacketFrom] Updating node \(packet.from.toHex(), privacy: .public) hopsAway=\(node.hopsAway)")
 				}
 				
@@ -312,7 +366,12 @@ extension MeshPackets {
 	/// - Parameter overTheMesh: true when this NodeInfo arrived as an over-the-air packet from a
 	///   remote node — logged on .mesh so it appears in the Packet Stream. false for local updates
 	///   (e.g. the favorite action), which did not cross the mesh and log on .data.
-	func upsertNodeInfoPacket (packet: MeshPacket, favorite: Bool = false, overTheMesh: Bool = true) {
+	/// - Parameter acceptsKeyReplacement: Set only for a contact import where the person was shown
+	///   that the key differs from the stored one and confirmed the replacement. It lifts
+	///   first-wins for that one write, so the app ends up holding the same key the `add_contact`
+	///   just gave the radio. Every other path leaves it false and keeps first-wins.
+	func upsertNodeInfoPacket (packet: MeshPacket, favorite: Bool = false, overTheMesh: Bool = true,
+	                           acceptsKeyReplacement: Bool = false) {
 
 		let details = nodeInfoLogDetails(from: packet)
 		if overTheMesh {
@@ -331,9 +390,11 @@ extension MeshPackets {
 			
 			let fetchedNode = try modelContext.fetch(fetchNodeInfoAppRequest)
 			if fetchedNode.count == 0 {
-				// Not Found Insert
-				let newNode = NodeInfoEntity()
-				modelContext.insert(newNode)
+				// Not Found Insert. Use findOrCreateNode (not a bare insert): NodeInfoEntity.num is
+				// @Attribute(.unique), and the fetch above only sees SAVED rows — a crafted second
+				// NODEINFO packet arriving inside the debounced-save window would otherwise create a
+				// second un-saved node with the same num and trap with a fatal SwiftData assertion.
+				let newNode = findOrCreateNode(num: Int64(packet.from), context: modelContext)
 				newNode.id = Int64(packet.from)
 				newNode.num = Int64(packet.from)
 				newNode.favorite = favorite
@@ -349,13 +410,24 @@ extension MeshPackets {
 				newNode.viaMqtt = packet.viaMqtt
 				
 				if packet.to == Constants.maximumNodeNum || packet.to == UserDefaults.preferredPeripheralNum {
-					newNode.channel = Int32(packet.channel)
+					newNode.channel = Int32(truncatingIfNeeded: packet.channel)
 				}
 				if let nodeInfoMessage = try? NodeInfo(serializedBytes: packet.decoded.payload) {
 					newNode.favorite = nodeInfoMessage.isFavorite
+					// Derive the "Signed node" shield from the radio-verified transport signature
+					// (MeshPacket.xeddsa_signed, set by the local radio only after it cryptographically
+					// verifies this packet's XEdDSA signature) — NOT from the NodeInfo payload's
+					// has_xeddsa_signed bit, which is attacker-controlled over the mesh and would let a
+					// spoofed NODEINFO forge the verified shield. This still marks any node we hear
+					// signing (not just the connected one); the connected radio's NodeDB dump path
+					// (MeshPackets.nodeInfoPacket) keeps sourcing it from the radio's own database.
+					newNode.hasXeddsaSigned = packet.xeddsaSigned
+					if nodeInfoMessage.hasDeviceMetrics, nodeInfoMessage.deviceMetrics.hasBatteryLevel {
+						newNode.updateBatteryLevel(Int32(truncatingIfNeeded: nodeInfoMessage.deviceMetrics.batteryLevel), at: packet.rxTime > 0 ? Date(timeIntervalSince1970: TimeInterval(packet.rxTime)) : nil)
+					}
 				}
 				if packet.hopStart != 0 && packet.hopLimit <= packet.hopStart {
-					newNode.hopsAway = Int32(packet.hopStart - packet.hopLimit)
+					newNode.hopsAway = Int32(truncatingIfNeeded: packet.hopStart - packet.hopLimit)
 				}
 				
 				if let newUserMessage = try? User(serializedBytes: packet.decoded.payload) {
@@ -373,8 +445,11 @@ extension MeshPackets {
 						}
 					} else {
 						
-						let newUser = UserEntity()
-						modelContext.insert(newUser)
+						// findOrCreateNode already attached a find-or-create user for this num; reuse it
+						// (or find-or-create) instead of a bare insert. UserEntity.num is @Attribute(.unique)
+						// and the fetch only sees SAVED rows, so a duplicate insert inside the debounce
+						// window would trap on save when a second NODEINFO packet lands.
+						let newUser = newNode.user ?? findOrCreateUser(num: Int64(truncatingIfNeeded: packet.from), context: modelContext)
 						newUser.userId = newNode.num.toHex()
 						newUser.num = Int64(packet.from)
 						newUser.longName = newUserMessage.longName
@@ -403,8 +478,8 @@ extension MeshPackets {
 						let hwDescriptor1 = FetchDescriptor<DeviceHardwareEntity>(
 							predicate: #Predicate { $0.hwModel == fetchHwModel1 }
 						)
-						if let hardwareEntity = try? modelContext.fetch(hwDescriptor1).first {
-							newUser.hwDisplayName = hardwareEntity.displayName
+						if let hardware = try? modelContext.fetch(hwDescriptor1) {
+							newUser.hwDisplayName = HardwareCatalogResolver.presentation(for: fetchHwModel1, in: hardware)?.displayName
 						}
 						newNode.user = newUser
 						
@@ -415,7 +490,7 @@ extension MeshPackets {
 									Notification(
 										id: (UUID().uuidString),
 										title: "New Node".localized,
-										subtitle: "\(newUser.longName ?? "Unknown".localized)",
+										subtitle: "\(newUser.localLongName ?? "Unknown".localized)",
 										content: "New Node has been discovered".localized,
 										target: "nodes",
 										path: "meshtastic:///nodes?nodenum=\(newUser.num)"
@@ -463,20 +538,28 @@ extension MeshPackets {
 			} else {
 				// Update an existing node
 				if packet.to == Constants.maximumNodeNum || packet.to == UserDefaults.preferredPeripheralNum {
-					fetchedNode[0].channel = Int32(packet.channel)
+					fetchedNode[0].channel = Int32(truncatingIfNeeded: packet.channel)
 				}
 				
 				if let nodeInfoMessage = try? NodeInfo(serializedBytes: packet.decoded.payload) {
 
 					fetchedNode[0].favorite = nodeInfoMessage.isFavorite
+					// Latch the "Signed node" shield from the radio-verified transport signature
+					// (MeshPacket.xeddsa_signed), NOT the attacker-controllable NodeInfo payload bit —
+					// otherwise a spoofed NODEINFO could forge the verified shield for any node. Latching
+					// means one verified signed broadcast persists even if a later packet omits the bit.
+					fetchedNode[0].hasXeddsaSigned = fetchedNode[0].hasXeddsaSigned || packet.xeddsaSigned
 					if nodeInfoMessage.hasDeviceMetrics {
 						let telemetry = TelemetryEntity()
 						modelContext.insert(telemetry)
-						telemetry.batteryLevel = Int32(nodeInfoMessage.deviceMetrics.batteryLevel)
+						telemetry.batteryLevel = Int32(truncatingIfNeeded: nodeInfoMessage.deviceMetrics.batteryLevel)
 						telemetry.voltage = nodeInfoMessage.deviceMetrics.voltage
 						telemetry.channelUtilization = nodeInfoMessage.deviceMetrics.channelUtilization
 						telemetry.airUtilTx = nodeInfoMessage.deviceMetrics.airUtilTx
-						telemetry.nodeTelemetry = fetchedNode[0]
+						telemetry.nodeNum = fetchedNode[0].num
+						if nodeInfoMessage.deviceMetrics.hasBatteryLevel {
+							fetchedNode[0].updateBatteryLevel(Int32(truncatingIfNeeded: nodeInfoMessage.deviceMetrics.batteryLevel), at: packet.rxTime > 0 ? Date(timeIntervalSince1970: TimeInterval(packet.rxTime)) : nil)
+						}
 					}
 					if nodeInfoMessage.hasUser {
 						fetchedNode[0].user?.userId = nodeInfoMessage.num.toHex()
@@ -498,25 +581,25 @@ extension MeshPackets {
 								fetchedNode[0].user?.unmessagable = false
 							}
 						}
-						if !nodeInfoMessage.user.publicKey.isEmpty {
-							fetchedNode[0].user?.pkiEncrypted = true
-							fetchedNode[0].user?.publicKey = nodeInfoMessage.user.publicKey
-						}
+						// Security (finding H1): first-wins on the public key. See `applyInboundPublicKey`.
+						fetchedNode[0].user?.applyInboundPublicKey(nodeInfoMessage.user.publicKey, nodeNum: Int64(nodeInfoMessage.num))
 						if let user = fetchedNode.first?.user {
 							let fetchHwModel2 = Int64(user.hwModelId)
 							let hwDescriptor2 = FetchDescriptor<DeviceHardwareEntity>(
 								predicate: #Predicate { $0.hwModel == fetchHwModel2 }
 							)
-							if let hardwareEntity = try? modelContext.fetch(hwDescriptor2).first {
-								user.hwDisplayName = hardwareEntity.displayName
+							if let hardware = try? modelContext.fetch(hwDescriptor2) {
+								user.hwDisplayName = HardwareCatalogResolver.presentation(for: fetchHwModel2, in: hardware)?.displayName
 							}
 						}
 					}
 				} else if let userMessage = try? User(serializedBytes: packet.decoded.payload), !userMessage.id.isEmpty {
 					// Mesh broadcast sends a User protobuf (not wrapped in NodeInfo)
 					if fetchedNode[0].user == nil {
-						let newUser = UserEntity()
-						modelContext.insert(newUser)
+						// findOrCreateUser (not a bare insert): a user row for this unique num may already
+						// exist (orphaned or pending) even though this saved node's user is nil, so a bare
+						// insert would trap on save.
+						let newUser = findOrCreateUser(num: Int64(truncatingIfNeeded: packet.from), context: modelContext)
 						fetchedNode[0].user = newUser
 					}
 					fetchedNode[0].user?.userId = packet.from.toHex()
@@ -533,16 +616,20 @@ extension MeshPackets {
 						let containsRole = roles.contains(Int(fetchedNode[0].user?.role ?? -1))
 						fetchedNode[0].user?.unmessagable = containsRole
 					}
-					if !userMessage.publicKey.isEmpty {
-						fetchedNode[0].user?.pkiEncrypted = true
-						fetchedNode[0].user?.publicKey = userMessage.publicKey
+					if acceptsKeyReplacement {
+						// A confirmed import: the sheet showed the key differs and the person said to
+						// replace it, and the radio has already taken it. See `acceptImportedPublicKey`.
+						fetchedNode[0].user?.acceptImportedPublicKey(userMessage.publicKey)
+					} else {
+						// Security (finding H1): first-wins on the public key. See `applyInboundPublicKey`.
+						fetchedNode[0].user?.applyInboundPublicKey(userMessage.publicKey, nodeNum: Int64(packet.from))
 					}
 					if packet.hopStart != 0 && packet.hopLimit <= packet.hopStart {
-						fetchedNode[0].hopsAway = Int32(packet.hopStart - packet.hopLimit)
+						fetchedNode[0].hopsAway = Int32(truncatingIfNeeded: packet.hopStart - packet.hopLimit)
 					}
 
 				} else if packet.hopStart != 0 && packet.hopLimit <= packet.hopStart {
-					fetchedNode[0].hopsAway = Int32(packet.hopStart - packet.hopLimit)
+					fetchedNode[0].hopsAway = Int32(truncatingIfNeeded: packet.hopStart - packet.hopLimit)
 				}
 				if fetchedNode[0].user == nil {
 					do {
@@ -603,25 +690,49 @@ extension MeshPackets {
 						let posNum = Int64(packet.from)
 						// Previous latest is tracked directly on the node — no PositionEntity table scan.
 						let previousLatest = fetchedNode[0].latestPosition
-						previousLatest?.latest = false
 
-						let position = PositionEntity()
-						modelContext.insert(position)
+						// Near-duplicate fixes REUSE the previous-latest row instead of insert-new +
+						// delete-old. The old per-packet delete left every main-thread holder of the
+						// node's latestPositionCache (node list rows, node detail, the Watch update
+						// walk) one merge window away from a SwiftData invalid-entity SIGTRAP — and
+						// for a stationary node that window reopened on every position packet.
+						// Updating the same row keeps every outstanding handle valid; rows are now
+						// only deleted when a node actually moves beyond the 9m near-duplicate radius.
+						let newCoordinate = CLLocationCoordinate2D(
+							latitude: Double(positionMessage.latitudeI) / 1e7,
+							longitude: Double(positionMessage.longitudeI) / 1e7
+						)
+						let reusePreviousLatest: Bool = {
+							guard let previousLatest, let prevCoord = previousLatest.nodeCoordinate else { return false }
+							return prevCoord.distance(from: newCoordinate) < 9.0
+						}()
+
+						let position: PositionEntity
+						if reusePreviousLatest, let previousLatest {
+							position = previousLatest
+						} else {
+							previousLatest?.latest = false
+							position = PositionEntity()
+							modelContext.insert(position)
+						}
 						position.latest = true
 						position.snr = packet.rxSnr
 						position.rssi = packet.rxRssi
-						position.seqNo = Int32(positionMessage.seqNumber)
+						// All of these protobuf fields are UInt32; convert with truncatingIfNeeded
+						// (as the rest of this file does) so an attacker-crafted value > Int32.max
+						// can't SIGTRAP the app on a single unauthenticated POSITION_APP packet.
+						position.seqNo = Int32(truncatingIfNeeded: positionMessage.seqNumber)
 						position.latitudeI = positionMessage.latitudeI
 						position.longitudeI = positionMessage.longitudeI
 						position.altitude = positionMessage.altitude
-						position.satsInView = Int32(positionMessage.satsInView)
-						position.speed = Int32(positionMessage.groundSpeed)
-						let heading = Int32(positionMessage.groundTrack)
-						// Throw out bad haeadings from the device
-						if heading >= 0 && heading <= 360 {
-							position.heading = Int32(positionMessage.groundTrack)
-						}
-						position.precisionBits = Int32(positionMessage.precisionBits)
+						position.satsInView = Int32(truncatingIfNeeded: positionMessage.satsInView)
+						position.speed = Int32(truncatingIfNeeded: positionMessage.groundSpeed)
+						position.heading = positionMessage.groundTrackDegrees ?? 0
+						// Clamp to the valid maximum (32 = full precision) instead of truncatingIfNeeded: an
+						// oversized UInt32 would wrap to a negative/garbage Int32 that the reduced-precision
+						// prune below (precisionBits != 32 && != 0) would treat as reduced accuracy and erase
+						// this node's stored position history. min(_, 32) is always <= 32 so it can't trap.
+						position.precisionBits = Int32(min(positionMessage.precisionBits, 32))
 						if positionMessage.timestamp != 0 {
 							position.time = Date(timeIntervalSince1970: TimeInterval(Int64(positionMessage.timestamp)))
 						} else {
@@ -632,17 +743,14 @@ extension MeshPackets {
 						position.nodePosition = fetchedNode[0]
 						fetchedNode[0].latestPositionCache = position
 
-						if position.precisionBits == 32 || position.precisionBits == 0 {
-							// Full precision: drop a near-duplicate of the previous latest (within 9m).
-							if let previousLatest,
-								let prevCoord = previousLatest.nodeCoordinate,
-								let positionCoord = position.nodeCoordinate,
-								prevCoord.distance(from: positionCoord) < 9.0 {
-								modelContext.delete(previousLatest)
-							}
-						} else {
-							// Reduced accuracy: keep no history. Delete this node's older positions via its own
-							// relationship (small for reduced-accuracy nodes) instead of a global table scan.
+						let geofenceNodeName = fetchedNode[0].user?.localLongName ?? fetchedNode[0].user?.shortName ?? "\(packet.from)"
+						evaluateGeofences(nodeNum: posNum, latitudeI: positionMessage.latitudeI, longitudeI: positionMessage.longitudeI, nodeName: geofenceNodeName)
+
+						if !reusePreviousLatest && position.precisionBits != 32 && position.precisionBits != 0 {
+							// Reduced accuracy and the fuzzed coordinate actually moved: keep no history.
+							// Delete this node's older positions via its own relationship (small for
+							// reduced-accuracy nodes) instead of a global table scan. When the row was
+							// reused (the common, stationary case) there is nothing to delete.
 							for old in fetchedNode[0].positions where !old.latest {
 								modelContext.delete(old)
 							}
@@ -669,7 +777,7 @@ extension MeshPackets {
 							}
 						}
 
-						fetchedNode[0].channel = Int32(packet.channel)
+						fetchedNode[0].channel = Int32(truncatingIfNeeded: packet.channel)
 						
 						scheduleDebouncedSave()
 						Logger.data.debug("📍 [Position] buffered for Node: \(fetchedNode[0].num.toHex(), privacy: .public)")
@@ -686,7 +794,19 @@ extension MeshPackets {
 		}
 	}
 	
-	func upsertBluetoothConfigPacket(config: Config.BluetoothConfig, nodeNum: Int64, sessionPasskey: Data? = Data()) {
+	/// Marks a node as successfully administered. Called when an admin response arrives
+	/// carrying a session passkey — proof that at least one admin request we sent to this
+	/// node succeeded. Never cleared once set; gates admin-only UI (like the status message
+	/// editor) for nodes other than the connected one.
+	func markNodeAdministered(num: Int64) {
+		var descriptor = FetchDescriptor<NodeInfoEntity>(predicate: #Predicate<NodeInfoEntity> { $0.num == num })
+		descriptor.fetchLimit = 1
+		guard let node = try? modelContext.fetch(descriptor).first, !node.hasBeenAdministered else { return }
+		node.hasBeenAdministered = true
+		savePendingChanges()
+	}
+
+	func upsertBluetoothConfigPacket(config: Config.BluetoothConfig, nodeNum: Int64, sessionPasskey: Data? = nil) {
 		
 		let logString = String.localizedStringWithFormat("Bluetooth config received: %@".localized, String(nodeNum))
 		Logger.admin.info("📶 \(logString, privacy: .public)")
@@ -703,14 +823,14 @@ extension MeshPackets {
 					modelContext.insert(newBluetoothConfig)
 					newBluetoothConfig.enabled = config.enabled
 					newBluetoothConfig.mode = Int32(config.mode.rawValue)
-					newBluetoothConfig.fixedPin = Int32(config.fixedPin)
+					newBluetoothConfig.fixedPin = Int32(truncatingIfNeeded: config.fixedPin)
 					fetchedNode[0].bluetoothConfig = newBluetoothConfig
 				} else {
 					fetchedNode[0].bluetoothConfig?.enabled = config.enabled
 					fetchedNode[0].bluetoothConfig?.mode = Int32(config.mode.rawValue)
-					fetchedNode[0].bluetoothConfig?.fixedPin = Int32(config.fixedPin)
+					fetchedNode[0].bluetoothConfig?.fixedPin = Int32(truncatingIfNeeded: config.fixedPin)
 				}
-				if sessionPasskey != nil {
+				if let sessionPasskey, !sessionPasskey.isEmpty {
 					fetchedNode[0].sessionPasskey = sessionPasskey
 					fetchedNode[0].sessionExpiration = Date().addingTimeInterval(300)
 				}
@@ -725,7 +845,7 @@ extension MeshPackets {
 		}
 	}
 	
-	func upsertDeviceConfigPacket(config: Config.DeviceConfig, nodeNum: Int64, sessionPasskey: Data? = Data()) {
+	func upsertDeviceConfigPacket(config: Config.DeviceConfig, nodeNum: Int64, sessionPasskey: Data? = nil) {
 		
 		let logString = String.localizedStringWithFormat("Device config received: %@".localized, String(nodeNum))
 		Logger.admin.info("📟 \(logString, privacy: .public)")
@@ -740,8 +860,8 @@ extension MeshPackets {
 					let newDeviceConfig = DeviceConfigEntity()
 					modelContext.insert(newDeviceConfig)
 					newDeviceConfig.role = Int32(config.role.rawValue)
-					newDeviceConfig.buttonGpio = Int32(config.buttonGpio)
-					newDeviceConfig.buzzerGpio =  Int32(config.buzzerGpio)
+					newDeviceConfig.buttonGpio = Int32(truncatingIfNeeded: config.buttonGpio)
+					newDeviceConfig.buzzerGpio =  Int32(truncatingIfNeeded: config.buzzerGpio)
 					newDeviceConfig.rebroadcastMode = Int32(config.rebroadcastMode.rawValue)
 					newDeviceConfig.nodeInfoBroadcastSecs = Int32(truncating: config.nodeInfoBroadcastSecs as NSNumber)
 					newDeviceConfig.doubleTapAsButtonPress = config.doubleTapAsButtonPress
@@ -752,8 +872,8 @@ extension MeshPackets {
 					fetchedNode[0].deviceConfig = newDeviceConfig
 				} else {
 					fetchedNode[0].deviceConfig?.role = Int32(config.role.rawValue)
-					fetchedNode[0].deviceConfig?.buttonGpio = Int32(config.buttonGpio)
-					fetchedNode[0].deviceConfig?.buzzerGpio = Int32(config.buzzerGpio)
+					fetchedNode[0].deviceConfig?.buttonGpio = Int32(truncatingIfNeeded: config.buttonGpio)
+					fetchedNode[0].deviceConfig?.buzzerGpio = Int32(truncatingIfNeeded: config.buzzerGpio)
 					fetchedNode[0].deviceConfig?.rebroadcastMode = Int32(config.rebroadcastMode.rawValue)
 					fetchedNode[0].deviceConfig?.nodeInfoBroadcastSecs = Int32(truncating: config.nodeInfoBroadcastSecs as NSNumber)
 					fetchedNode[0].deviceConfig?.doubleTapAsButtonPress = config.doubleTapAsButtonPress
@@ -762,7 +882,7 @@ extension MeshPackets {
 					fetchedNode[0].deviceConfig?.isManaged = config.isManaged
 					fetchedNode[0].deviceConfig?.tzdef = config.tzdef
 				}
-				if sessionPasskey != nil {
+				if let sessionPasskey, !sessionPasskey.isEmpty {
 					fetchedNode[0].sessionPasskey = sessionPasskey
 					fetchedNode[0].sessionExpiration = Date().addingTimeInterval(300)
 				}
@@ -775,7 +895,7 @@ extension MeshPackets {
 		}
 	}
 	
-	func upsertDisplayConfigPacket(config: Config.DisplayConfig, nodeNum: Int64, sessionPasskey: Data? = Data()) {
+	func upsertDisplayConfigPacket(config: Config.DisplayConfig, nodeNum: Int64, sessionPasskey: Data? = nil) {
 		
 		let logString = String.localizedStringWithFormat("Display config received: %@".localized, nodeNum.toHex())
 		Logger.data.info("🖥️ \(logString, privacy: .public)")
@@ -815,7 +935,7 @@ extension MeshPackets {
 					fetchedNode[0].displayConfig?.headingBold = config.headingBold
 					fetchedNode[0].displayConfig?.use12HClock = config.use12HClock
 				}
-				if sessionPasskey != nil {
+				if let sessionPasskey, !sessionPasskey.isEmpty {
 					fetchedNode[0].sessionPasskey = sessionPasskey
 					fetchedNode[0].sessionExpiration = Date().addingTimeInterval(300)
 				}
@@ -831,7 +951,7 @@ extension MeshPackets {
 		}
 	}
 	
-	func upsertLoRaConfigPacket(config: Config.LoRaConfig, nodeNum: Int64, sessionPasskey: Data? = Data()) {
+	func upsertLoRaConfigPacket(config: Config.LoRaConfig, nodeNum: Int64, sessionPasskey: Data? = nil) {
 		
 		let logString = String.localizedStringWithFormat("LoRa config received: %@".localized, nodeNum.toHex())
 		Logger.data.info("📻 \(logString, privacy: .public)")
@@ -850,16 +970,17 @@ extension MeshPackets {
 					newLoRaConfig.regionCode = Int32(config.region.rawValue)
 					newLoRaConfig.usePreset = config.usePreset
 					newLoRaConfig.modemPreset = Int32(config.modemPreset.rawValue)
-					newLoRaConfig.bandwidth = Int32(config.bandwidth)
-					newLoRaConfig.spreadFactor = Int32(config.spreadFactor)
-					newLoRaConfig.codingRate = Int32(config.codingRate)
+					newLoRaConfig.bandwidth = Int32(truncatingIfNeeded: config.bandwidth)
+					newLoRaConfig.spreadFactor = Int32(truncatingIfNeeded: config.spreadFactor)
+					newLoRaConfig.codingRate = Int32(truncatingIfNeeded: config.codingRate)
 					newLoRaConfig.frequencyOffset = config.frequencyOffset
 					newLoRaConfig.overrideFrequency = config.overrideFrequency
 					newLoRaConfig.overrideDutyCycle = config.overrideDutyCycle
-					newLoRaConfig.hopLimit = Int32(config.hopLimit)
-					newLoRaConfig.txPower = Int32(config.txPower)
+					newLoRaConfig.paFanDisabled = config.paFanDisabled
+					newLoRaConfig.hopLimit = Int32(truncatingIfNeeded: config.hopLimit)
+					newLoRaConfig.txPower = Int32(truncatingIfNeeded: config.txPower)
 					newLoRaConfig.txEnabled = config.txEnabled
-					newLoRaConfig.channelNum = Int32(config.channelNum)
+					newLoRaConfig.channelNum = Int32(truncatingIfNeeded: config.channelNum)
 					newLoRaConfig.sx126xRxBoostedGain = config.sx126XRxBoostedGain
 					newLoRaConfig.ignoreMqtt = config.ignoreMqtt
 					newLoRaConfig.okToMqtt = config.configOkToMqtt
@@ -868,22 +989,23 @@ extension MeshPackets {
 					fetchedNode[0].loRaConfig?.regionCode = Int32(config.region.rawValue)
 					fetchedNode[0].loRaConfig?.usePreset = config.usePreset
 					fetchedNode[0].loRaConfig?.modemPreset = Int32(config.modemPreset.rawValue)
-					fetchedNode[0].loRaConfig?.bandwidth = Int32(config.bandwidth)
-					fetchedNode[0].loRaConfig?.spreadFactor = Int32(config.spreadFactor)
-					fetchedNode[0].loRaConfig?.codingRate = Int32(config.codingRate)
+					fetchedNode[0].loRaConfig?.bandwidth = Int32(truncatingIfNeeded: config.bandwidth)
+					fetchedNode[0].loRaConfig?.spreadFactor = Int32(truncatingIfNeeded: config.spreadFactor)
+					fetchedNode[0].loRaConfig?.codingRate = Int32(truncatingIfNeeded: config.codingRate)
 					fetchedNode[0].loRaConfig?.frequencyOffset = config.frequencyOffset
 					fetchedNode[0].loRaConfig?.overrideFrequency = config.overrideFrequency
 					fetchedNode[0].loRaConfig?.overrideDutyCycle = config.overrideDutyCycle
-					fetchedNode[0].loRaConfig?.hopLimit = Int32(config.hopLimit)
-					fetchedNode[0].loRaConfig?.txPower = Int32(config.txPower)
+					fetchedNode[0].loRaConfig?.paFanDisabled = config.paFanDisabled
+					fetchedNode[0].loRaConfig?.hopLimit = Int32(truncatingIfNeeded: config.hopLimit)
+					fetchedNode[0].loRaConfig?.txPower = Int32(truncatingIfNeeded: config.txPower)
 					fetchedNode[0].loRaConfig?.txEnabled = config.txEnabled
-					fetchedNode[0].loRaConfig?.channelNum = Int32(config.channelNum)
+					fetchedNode[0].loRaConfig?.channelNum = Int32(truncatingIfNeeded: config.channelNum)
 					fetchedNode[0].loRaConfig?.sx126xRxBoostedGain = config.sx126XRxBoostedGain
 					fetchedNode[0].loRaConfig?.ignoreMqtt = config.ignoreMqtt
 					fetchedNode[0].loRaConfig?.okToMqtt = config.configOkToMqtt
 					fetchedNode[0].loRaConfig?.sx126xRxBoostedGain = config.sx126XRxBoostedGain
 				}
-				if sessionPasskey != nil {
+				if let sessionPasskey, !sessionPasskey.isEmpty {
 					fetchedNode[0].sessionPasskey = sessionPasskey
 					fetchedNode[0].sessionExpiration = Date().addingTimeInterval(300)
 				}
@@ -898,7 +1020,7 @@ extension MeshPackets {
 		}
 	}
 	
-	func upsertNetworkConfigPacket(config: Config.NetworkConfig, nodeNum: Int64, sessionPasskey: Data? = Data()) {
+	func upsertNetworkConfigPacket(config: Config.NetworkConfig, nodeNum: Int64, sessionPasskey: Data? = nil) {
 		
 		let logString = String.localizedStringWithFormat("Network config received: %@".localized, String(nodeNum))
 		Logger.data.info("🌐 \(logString, privacy: .public)")
@@ -918,7 +1040,7 @@ extension MeshPackets {
 					newNetworkConfig.wifiPsk = config.wifiPsk
 					newNetworkConfig.ntpServer = config.ntpServer
 					newNetworkConfig.ethEnabled = config.ethEnabled
-					newNetworkConfig.enabledProtocols = Int32(config.enabledProtocols)
+					newNetworkConfig.enabledProtocols = Int32(truncatingIfNeeded: config.enabledProtocols)
 					newNetworkConfig.addressMode = Int32(config.addressMode.rawValue)
 					newNetworkConfig.rsyslogServer = config.rsyslogServer
 					newNetworkConfig.ip = Int32(bitPattern: config.ipv4Config.ip)
@@ -932,7 +1054,7 @@ extension MeshPackets {
 					fetchedNode[0].networkConfig?.wifiSsid = config.wifiSsid
 					fetchedNode[0].networkConfig?.wifiPsk = config.wifiPsk
 					fetchedNode[0].networkConfig?.ntpServer = config.ntpServer
-					fetchedNode[0].networkConfig?.enabledProtocols = Int32(config.enabledProtocols)
+					fetchedNode[0].networkConfig?.enabledProtocols = Int32(truncatingIfNeeded: config.enabledProtocols)
 					fetchedNode[0].networkConfig?.addressMode = Int32(config.addressMode.rawValue)
 					fetchedNode[0].networkConfig?.rsyslogServer = config.rsyslogServer
 					fetchedNode[0].networkConfig?.ip = Int32(bitPattern: config.ipv4Config.ip)
@@ -940,7 +1062,7 @@ extension MeshPackets {
 					fetchedNode[0].networkConfig?.subnet = Int32(bitPattern: config.ipv4Config.subnet)
 					fetchedNode[0].networkConfig?.dns = Int32(bitPattern: config.ipv4Config.dns)
 				}
-				if sessionPasskey != nil {
+				if let sessionPasskey, !sessionPasskey.isEmpty {
 					fetchedNode[0].sessionPasskey = sessionPasskey
 					fetchedNode[0].sessionExpiration = Date().addingTimeInterval(300)
 				}
@@ -955,7 +1077,7 @@ extension MeshPackets {
 		}
 	}
 	
-	func upsertPositionConfigPacket(config: Config.PositionConfig, nodeNum: Int64, sessionPasskey: Data? = Data()) {
+	func upsertPositionConfigPacket(config: Config.PositionConfig, nodeNum: Int64, sessionPasskey: Data? = nil) {
 		
 		let logString = String.localizedStringWithFormat("Position config received: %@".localized, String(nodeNum))
 		Logger.data.info("🗺️ \(logString, privacy: .public)")
@@ -999,7 +1121,7 @@ extension MeshPackets {
 					fetchedNode[0].positionConfig?.gpsUpdateInterval = Int32(truncatingIfNeeded: config.gpsUpdateInterval)
 					fetchedNode[0].positionConfig?.positionFlags = Int32(truncatingIfNeeded: config.positionFlags)
 				}
-				if sessionPasskey != nil {
+				if let sessionPasskey, !sessionPasskey.isEmpty {
 					fetchedNode[0].sessionPasskey = sessionPasskey
 					fetchedNode[0].sessionExpiration = Date().addingTimeInterval(300)
 				}
@@ -1014,7 +1136,7 @@ extension MeshPackets {
 		}
 	}
 	
-	func upsertPowerConfigPacket(config: Config.PowerConfig, nodeNum: Int64, sessionPasskey: Data? = Data()) {
+	func upsertPowerConfigPacket(config: Config.PowerConfig, nodeNum: Int64, sessionPasskey: Data? = nil) {
 		let logString = String.localizedStringWithFormat("Power config received: %@".localized, String(nodeNum))
 		Logger.data.info("🗺️ \(logString, privacy: .public)")
 		
@@ -1029,7 +1151,7 @@ extension MeshPackets {
 					let newPowerConfig = PowerConfigEntity()
 					modelContext.insert(newPowerConfig)
 					newPowerConfig.adcMultiplierOverride = config.adcMultiplierOverride
-					newPowerConfig.deviceBatteryInaAddress = Int32(config.deviceBatteryInaAddress)
+					newPowerConfig.deviceBatteryInaAddress = Int32(truncatingIfNeeded: config.deviceBatteryInaAddress)
 					newPowerConfig.isPowerSaving = config.isPowerSaving
 					newPowerConfig.lsSecs = Int32(truncatingIfNeeded: config.lsSecs)
 					newPowerConfig.minWakeSecs = Int32(truncatingIfNeeded: config.minWakeSecs)
@@ -1038,14 +1160,14 @@ extension MeshPackets {
 					fetchedNode[0].powerConfig = newPowerConfig
 				} else {
 					fetchedNode[0].powerConfig?.adcMultiplierOverride = config.adcMultiplierOverride
-					fetchedNode[0].powerConfig?.deviceBatteryInaAddress = Int32(config.deviceBatteryInaAddress)
+					fetchedNode[0].powerConfig?.deviceBatteryInaAddress = Int32(truncatingIfNeeded: config.deviceBatteryInaAddress)
 					fetchedNode[0].powerConfig?.isPowerSaving = config.isPowerSaving
 					fetchedNode[0].powerConfig?.lsSecs = Int32(truncatingIfNeeded: config.lsSecs)
 					fetchedNode[0].powerConfig?.minWakeSecs = Int32(truncatingIfNeeded: config.minWakeSecs)
 					fetchedNode[0].powerConfig?.onBatteryShutdownAfterSecs = Int32(truncatingIfNeeded: config.onBatteryShutdownAfterSecs)
 					fetchedNode[0].powerConfig?.waitBluetoothSecs = Int32(truncatingIfNeeded: config.waitBluetoothSecs)
 				}
-				if sessionPasskey != nil {
+				if let sessionPasskey, !sessionPasskey.isEmpty {
 					fetchedNode[0].sessionPasskey = sessionPasskey
 					fetchedNode[0].sessionExpiration = Date().addingTimeInterval(300)
 				}
@@ -1060,8 +1182,18 @@ extension MeshPackets {
 		}
 	}
 	
-	func upsertSecurityConfigPacket(config: Config.SecurityConfig, nodeNum: Int64, sessionPasskey: Data? = Data()) {
-		
+	/// Mirrors the proto's positional `adminKey` repeated field onto the entity's three scalar slots,
+	/// clearing any slot the device no longer reports (a shrink from 3→1/2, or all the way to none) so a
+	/// retired key isn't retained and later written back into a device-profile (.cfg) export. Kept as one
+	/// helper so the insert and update branches of the security upsert stay in lockstep.
+	private func applyAdminKeys(_ adminKeys: [Data], to entity: SecurityConfigEntity) {
+		entity.adminKey = adminKeys.first
+		entity.adminKey2 = adminKeys.count > 1 ? adminKeys[1] : nil
+		entity.adminKey3 = adminKeys.count > 2 ? adminKeys[2] : nil
+	}
+
+	func upsertSecurityConfigPacket(config: Config.SecurityConfig, nodeNum: Int64, sessionPasskey: Data? = nil) {
+
 		let logString = String.localizedStringWithFormat("Security config received: @".localized, String(nodeNum))
 		Logger.data.info("🛡️ \(logString, privacy: .public)")
 		
@@ -1077,38 +1209,24 @@ extension MeshPackets {
 					modelContext.insert(newSecurityConfig)
 					newSecurityConfig.publicKey = config.publicKey
 					newSecurityConfig.privateKey = config.privateKey
-					if config.adminKey.count > 0 {
-						newSecurityConfig.adminKey = config.adminKey[0]
-						if config.adminKey.count > 1 {
-							newSecurityConfig.adminKey2 = config.adminKey[1]
-						}
-						if config.adminKey.count > 2 {
-							newSecurityConfig.adminKey3 = config.adminKey[2]
-						}
-					}
+					applyAdminKeys(config.adminKey, to: newSecurityConfig)
 					newSecurityConfig.isManaged = config.isManaged
 					newSecurityConfig.serialEnabled = config.serialEnabled
 					newSecurityConfig.debugLogApiEnabled = config.debugLogApiEnabled
 					newSecurityConfig.adminChannelEnabled = config.adminChannelEnabled
+					newSecurityConfig.packetSignaturePolicy = Int32(config.packetSignaturePolicy.rawValue)
 					fetchedNode[0].securityConfig = newSecurityConfig
-				} else {
-					fetchedNode[0].securityConfig?.publicKey = config.publicKey
-					fetchedNode[0].securityConfig?.privateKey = config.privateKey
-					if config.adminKey.count > 0 {
-						fetchedNode[0].securityConfig?.adminKey = config.adminKey[0]
-						if config.adminKey.count > 1 {
-							fetchedNode[0].securityConfig?.adminKey2 = config.adminKey[1]
-						}
-						if config.adminKey.count > 2 {
-							fetchedNode[0].securityConfig?.adminKey3 = config.adminKey[2]
-						}
-					}
-					fetchedNode[0].securityConfig?.isManaged = config.isManaged
-					fetchedNode[0].securityConfig?.serialEnabled = config.serialEnabled
-					fetchedNode[0].securityConfig?.debugLogApiEnabled = config.debugLogApiEnabled
-					fetchedNode[0].securityConfig?.adminChannelEnabled = config.adminChannelEnabled
+} else if let securityConfig = fetchedNode[0].securityConfig {
+					securityConfig.publicKey = config.publicKey
+					securityConfig.privateKey = config.privateKey
+					applyAdminKeys(config.adminKey, to: securityConfig)
+					securityConfig.isManaged = config.isManaged
+					securityConfig.serialEnabled = config.serialEnabled
+					securityConfig.debugLogApiEnabled = config.debugLogApiEnabled
+					securityConfig.adminChannelEnabled = config.adminChannelEnabled
+					securityConfig.packetSignaturePolicy = Int32(config.packetSignaturePolicy.rawValue)
 				}
-				if sessionPasskey?.count != 0 {
+				if let sessionPasskey, !sessionPasskey.isEmpty {
 					fetchedNode[0].sessionPasskey = sessionPasskey
 					fetchedNode[0].sessionExpiration = Date().addingTimeInterval(300)
 				}
@@ -1123,7 +1241,7 @@ extension MeshPackets {
 		}
 	}
 	
-	func upsertAudioModuleConfigPacket(config: ModuleConfig.AudioConfig, nodeNum: Int64, sessionPasskey: Data? = Data()) {
+	func upsertAudioModuleConfigPacket(config: ModuleConfig.AudioConfig, nodeNum: Int64, sessionPasskey: Data? = nil) {
 
 		let logString = String.localizedStringWithFormat("Audio module config received: %@".localized, String(nodeNum))
 		Logger.data.info("🔊 \(logString, privacy: .public)")
@@ -1138,23 +1256,23 @@ extension MeshPackets {
 					let newAudioConfig = AudioConfigEntity()
 					modelContext.insert(newAudioConfig)
 					newAudioConfig.codec2Enabled = config.codec2Enabled
-					newAudioConfig.pttPin = Int32(config.pttPin)
+					newAudioConfig.pttPin = Int32(truncatingIfNeeded: config.pttPin)
 					newAudioConfig.bitrate = Int32(config.bitrate.rawValue)
-					newAudioConfig.i2sWs = Int32(config.i2SWs)
-					newAudioConfig.i2sSd = Int32(config.i2SSd)
-					newAudioConfig.i2sDin = Int32(config.i2SDin)
-					newAudioConfig.i2sSck = Int32(config.i2SSck)
+					newAudioConfig.i2sWs = Int32(truncatingIfNeeded: config.i2SWs)
+					newAudioConfig.i2sSd = Int32(truncatingIfNeeded: config.i2SSd)
+					newAudioConfig.i2sDin = Int32(truncatingIfNeeded: config.i2SDin)
+					newAudioConfig.i2sSck = Int32(truncatingIfNeeded: config.i2SSck)
 					fetchedNode[0].audioConfig = newAudioConfig
 				} else {
 					fetchedNode[0].audioConfig?.codec2Enabled = config.codec2Enabled
-					fetchedNode[0].audioConfig?.pttPin = Int32(config.pttPin)
+					fetchedNode[0].audioConfig?.pttPin = Int32(truncatingIfNeeded: config.pttPin)
 					fetchedNode[0].audioConfig?.bitrate = Int32(config.bitrate.rawValue)
-					fetchedNode[0].audioConfig?.i2sWs = Int32(config.i2SWs)
-					fetchedNode[0].audioConfig?.i2sSd = Int32(config.i2SSd)
-					fetchedNode[0].audioConfig?.i2sDin = Int32(config.i2SDin)
-					fetchedNode[0].audioConfig?.i2sSck = Int32(config.i2SSck)
+					fetchedNode[0].audioConfig?.i2sWs = Int32(truncatingIfNeeded: config.i2SWs)
+					fetchedNode[0].audioConfig?.i2sSd = Int32(truncatingIfNeeded: config.i2SSd)
+					fetchedNode[0].audioConfig?.i2sDin = Int32(truncatingIfNeeded: config.i2SDin)
+					fetchedNode[0].audioConfig?.i2sSck = Int32(truncatingIfNeeded: config.i2SSck)
 				}
-				if sessionPasskey != nil {
+				if let sessionPasskey, !sessionPasskey.isEmpty {
 					fetchedNode[0].sessionPasskey = sessionPasskey
 					fetchedNode[0].sessionExpiration = Date().addingTimeInterval(300)
 				}
@@ -1169,7 +1287,7 @@ extension MeshPackets {
 		}
 	}
 
-	func upsertAmbientLightingModuleConfigPacket(config: ModuleConfig.AmbientLightingConfig, nodeNum: Int64, sessionPasskey: Data? = Data()) {
+	func upsertAmbientLightingModuleConfigPacket(config: ModuleConfig.AmbientLightingConfig, nodeNum: Int64, sessionPasskey: Data? = nil) {
 		
 		let logString = String.localizedStringWithFormat("Ambient Lighting module config received: %@".localized, String(nodeNum))
 		Logger.data.info("🏮 \(logString, privacy: .public)")
@@ -1182,29 +1300,17 @@ extension MeshPackets {
 			// Found a node, save Ambient Lighting Config
 			if !fetchedNode.isEmpty {
 				
-				if fetchedNode[0].cannedMessageConfig == nil {
-					let newAmbientLightingConfig = AmbientLightingConfigEntity()
-					modelContext.insert(newAmbientLightingConfig)
-					newAmbientLightingConfig.ledState = config.ledState
-					newAmbientLightingConfig.current = Int32(config.current)
-					newAmbientLightingConfig.red = Int32(config.red)
-					newAmbientLightingConfig.green = Int32(config.green)
-					newAmbientLightingConfig.blue = Int32(config.blue)
-					fetchedNode[0].ambientLightingConfig = newAmbientLightingConfig
-				} else {
-					
-					if fetchedNode[0].ambientLightingConfig == nil {
-						let newAmbientLighting = AmbientLightingConfigEntity()
-						modelContext.insert(newAmbientLighting)
-						fetchedNode[0].ambientLightingConfig = newAmbientLighting
-					}
-					fetchedNode[0].ambientLightingConfig?.ledState = config.ledState
-					fetchedNode[0].ambientLightingConfig?.current = Int32(config.current)
-					fetchedNode[0].ambientLightingConfig?.red = Int32(config.red)
-					fetchedNode[0].ambientLightingConfig?.green = Int32(config.green)
-					fetchedNode[0].ambientLightingConfig?.blue = Int32(config.blue)
+				if fetchedNode[0].ambientLightingConfig == nil {
+					let newAmbientLighting = AmbientLightingConfigEntity()
+					modelContext.insert(newAmbientLighting)
+					fetchedNode[0].ambientLightingConfig = newAmbientLighting
 				}
-				if sessionPasskey != nil {
+				fetchedNode[0].ambientLightingConfig?.ledState = config.ledState
+				fetchedNode[0].ambientLightingConfig?.current = Int32(truncatingIfNeeded: config.current)
+				fetchedNode[0].ambientLightingConfig?.red = Int32(truncatingIfNeeded: config.red)
+				fetchedNode[0].ambientLightingConfig?.green = Int32(truncatingIfNeeded: config.green)
+				fetchedNode[0].ambientLightingConfig?.blue = Int32(truncatingIfNeeded: config.blue)
+				if let sessionPasskey, !sessionPasskey.isEmpty {
 					fetchedNode[0].sessionPasskey = sessionPasskey
 					fetchedNode[0].sessionExpiration = Date().addingTimeInterval(300)
 				}
@@ -1219,7 +1325,7 @@ extension MeshPackets {
 		}
 	}
 	
-	func upsertCannedMessagesModuleConfigPacket(config: ModuleConfig.CannedMessageConfig, nodeNum: Int64, sessionPasskey: Data? = Data()) {
+	func upsertCannedMessagesModuleConfigPacket(config: ModuleConfig.CannedMessageConfig, nodeNum: Int64, sessionPasskey: Data? = nil) {
 		
 		let logString = String.localizedStringWithFormat("Canned Message module config received: %@".localized, String(nodeNum))
 		Logger.data.info("🥫 \(logString, privacy: .public)")
@@ -1235,30 +1341,31 @@ extension MeshPackets {
 				if fetchedNode[0].cannedMessageConfig == nil {
 					let newCannedMessageConfig = CannedMessageConfigEntity()
 					modelContext.insert(newCannedMessageConfig)
-					newCannedMessageConfig.enabled = config.enabled
+					// config.enabled is deprecated (no successor, removed from active use);
+					// tolerated on read but no longer written to the stored entity. (#2021)
 					newCannedMessageConfig.sendBell = config.sendBell
 					newCannedMessageConfig.rotary1Enabled = config.rotary1Enabled
 					newCannedMessageConfig.updown1Enabled = config.updown1Enabled
-					newCannedMessageConfig.inputbrokerPinA = Int32(config.inputbrokerPinA)
-					newCannedMessageConfig.inputbrokerPinB = Int32(config.inputbrokerPinB)
-					newCannedMessageConfig.inputbrokerPinPress = Int32(config.inputbrokerPinPress)
+					newCannedMessageConfig.inputbrokerPinA = Int32(truncatingIfNeeded: config.inputbrokerPinA)
+					newCannedMessageConfig.inputbrokerPinB = Int32(truncatingIfNeeded: config.inputbrokerPinB)
+					newCannedMessageConfig.inputbrokerPinPress = Int32(truncatingIfNeeded: config.inputbrokerPinPress)
 					newCannedMessageConfig.inputbrokerEventCw = Int32(config.inputbrokerEventCw.rawValue)
 					newCannedMessageConfig.inputbrokerEventCcw = Int32(config.inputbrokerEventCcw.rawValue)
 					newCannedMessageConfig.inputbrokerEventPress = Int32(config.inputbrokerEventPress.rawValue)
 					fetchedNode[0].cannedMessageConfig = newCannedMessageConfig
 				} else {
-					fetchedNode[0].cannedMessageConfig?.enabled = config.enabled
+					// config.enabled is deprecated (see above); no longer written. (#2021)
 					fetchedNode[0].cannedMessageConfig?.sendBell = config.sendBell
 					fetchedNode[0].cannedMessageConfig?.rotary1Enabled = config.rotary1Enabled
 					fetchedNode[0].cannedMessageConfig?.updown1Enabled = config.updown1Enabled
-					fetchedNode[0].cannedMessageConfig?.inputbrokerPinA = Int32(config.inputbrokerPinA)
-					fetchedNode[0].cannedMessageConfig?.inputbrokerPinB = Int32(config.inputbrokerPinB)
-					fetchedNode[0].cannedMessageConfig?.inputbrokerPinPress = Int32(config.inputbrokerPinPress)
+					fetchedNode[0].cannedMessageConfig?.inputbrokerPinA = Int32(truncatingIfNeeded: config.inputbrokerPinA)
+					fetchedNode[0].cannedMessageConfig?.inputbrokerPinB = Int32(truncatingIfNeeded: config.inputbrokerPinB)
+					fetchedNode[0].cannedMessageConfig?.inputbrokerPinPress = Int32(truncatingIfNeeded: config.inputbrokerPinPress)
 					fetchedNode[0].cannedMessageConfig?.inputbrokerEventCw = Int32(config.inputbrokerEventCw.rawValue)
 					fetchedNode[0].cannedMessageConfig?.inputbrokerEventCcw = Int32(config.inputbrokerEventCcw.rawValue)
 					fetchedNode[0].cannedMessageConfig?.inputbrokerEventPress = Int32(config.inputbrokerEventPress.rawValue)
 				}
-				if sessionPasskey != nil {
+				if let sessionPasskey, !sessionPasskey.isEmpty {
 					fetchedNode[0].sessionPasskey = sessionPasskey
 					fetchedNode[0].sessionExpiration = Date().addingTimeInterval(300)
 				}
@@ -1273,7 +1380,7 @@ extension MeshPackets {
 		}
 	}
 
-	func upsertDetectionSensorModuleConfigPacket(config: ModuleConfig.DetectionSensorConfig, nodeNum: Int64, sessionPasskey: Data? = Data()) {
+	func upsertDetectionSensorModuleConfigPacket(config: ModuleConfig.DetectionSensorConfig, nodeNum: Int64, sessionPasskey: Data? = nil) {
 		
 		let logString = String.localizedStringWithFormat("Detection Sensor module config received: %@".localized, String(nodeNum))
 		Logger.data.info("🕵️ \(logString, privacy: .public)")
@@ -1291,7 +1398,7 @@ extension MeshPackets {
 					newConfig.enabled = config.enabled
 					newConfig.sendBell = config.sendBell
 					newConfig.name = config.name
-					newConfig.monitorPin = Int32(config.monitorPin)
+					newConfig.monitorPin = Int32(truncatingIfNeeded: config.monitorPin)
 					newConfig.triggerType = Int32(config.detectionTriggerType.rawValue)
 					newConfig.usePullup = config.usePullup
 					newConfig.minimumBroadcastSecs = Int32(truncatingIfNeeded: config.minimumBroadcastSecs)
@@ -1301,13 +1408,13 @@ extension MeshPackets {
 					fetchedNode[0].detectionSensorConfig?.enabled = config.enabled
 					fetchedNode[0].detectionSensorConfig?.sendBell = config.sendBell
 					fetchedNode[0].detectionSensorConfig?.name = config.name
-					fetchedNode[0].detectionSensorConfig?.monitorPin = Int32(config.monitorPin)
+					fetchedNode[0].detectionSensorConfig?.monitorPin = Int32(truncatingIfNeeded: config.monitorPin)
 					fetchedNode[0].detectionSensorConfig?.usePullup = config.usePullup
 					fetchedNode[0].detectionSensorConfig?.triggerType = Int32(config.detectionTriggerType.rawValue)
 					fetchedNode[0].detectionSensorConfig?.minimumBroadcastSecs = Int32(truncatingIfNeeded: config.minimumBroadcastSecs)
 					fetchedNode[0].detectionSensorConfig?.stateBroadcastSecs = Int32(truncatingIfNeeded: config.stateBroadcastSecs)
 				}
-				if sessionPasskey != nil {
+				if let sessionPasskey, !sessionPasskey.isEmpty {
 					fetchedNode[0].sessionPasskey = sessionPasskey
 					fetchedNode[0].sessionExpiration = Date().addingTimeInterval(300)
 				}
@@ -1324,7 +1431,69 @@ extension MeshPackets {
 		}
 	}
 
-	func upsertExternalNotificationModuleConfigPacket(config: ModuleConfig.ExternalNotificationConfig, nodeNum: Int64, sessionPasskey: Data? = Data()) {
+	func upsertMeshBeaconModuleConfigPacket(config: ModuleConfig.MeshBeaconConfig, nodeNum: Int64, sessionPasskey: Data? = nil) {
+
+		let logString = String.localizedStringWithFormat("Mesh Beacon module config received: %@".localized, String(nodeNum))
+		Logger.data.info("📡 \(logString, privacy: .public)")
+
+		let fetchNum = Int64(nodeNum)
+		var fetchNodeInfoRequest = FetchDescriptor<NodeInfoEntity>(predicate: #Predicate<NodeInfoEntity> { $0.num == fetchNum })
+		fetchNodeInfoRequest.fetchLimit = 1
+		do {
+			let fetchedNode = try modelContext.fetch(fetchNodeInfoRequest)
+			// Found a node, save Mesh Beacon Config
+			if !fetchedNode.isEmpty {
+				let entity: MeshBeaconConfigEntity
+				if let existing = fetchedNode[0].meshBeaconConfig {
+					entity = existing
+				} else {
+					entity = MeshBeaconConfigEntity()
+					modelContext.insert(entity)
+					fetchedNode[0].meshBeaconConfig = entity
+				}
+				let values = MeshBeaconConfigValues(config: config)
+				entity.flags = values.flags
+				entity.broadcastMessage = values.message
+				entity.broadcastOfferChannelName = values.offerChannelName
+				entity.broadcastOfferChannelPSK = values.offerChannelPSK
+				entity.broadcastOfferRegion = values.offerRegion
+				entity.broadcastOfferPreset = values.offerPreset
+				entity.broadcastOfferFrequencySlot = values.offerFrequencySlot
+				entity.broadcastIntervalSecs = values.intervalSecs
+
+				// Rebuild the multi-target list from the incoming config (cascade replaces the old rows).
+				for old in entity.broadcastTargets {
+					modelContext.delete(old)
+				}
+				entity.broadcastTargets = values.targets.map { target in
+					let newTarget = BroadcastTargetEntity(
+						preset: target.preset,
+						region: target.region,
+						channelIndex: target.channelIndex,
+						frequencySlot: target.frequencySlot
+					)
+					modelContext.insert(newTarget)
+					return newTarget
+				}
+
+				if let sessionPasskey, !sessionPasskey.isEmpty {
+					fetchedNode[0].sessionPasskey = sessionPasskey
+					fetchedNode[0].sessionExpiration = Date().addingTimeInterval(300)
+				}
+				savePendingChanges()
+				Logger.data.info("💾 [MeshBeaconConfigEntity] Updated for node: \(nodeNum.toHex(), privacy: .public)")
+
+			} else {
+				Logger.data.error("💥 [MeshBeaconConfigEntity] No Nodes found in local database matching node \(nodeNum.toHex(), privacy: .public) unable to save Mesh Beacon Module Config")
+			}
+
+		} catch {
+			let nsError = error as NSError
+			Logger.data.error("💥 [MeshBeaconConfigEntity] Fetching node for core data failed: \(nsError, privacy: .public)")
+		}
+	}
+
+	func upsertExternalNotificationModuleConfigPacket(config: ModuleConfig.ExternalNotificationConfig, nodeNum: Int64, sessionPasskey: Data? = nil) {
 		
 		let logString = String.localizedStringWithFormat("External Notification module config received: %@".localized, String(nodeNum))
 		Logger.data.info("📣 \(logString, privacy: .public)")
@@ -1349,11 +1518,11 @@ extension MeshPackets {
 					newExternalNotificationConfig.alertMessageBuzzer = config.alertMessageBuzzer
 					newExternalNotificationConfig.alertMessageVibra = config.alertMessageVibra
 					newExternalNotificationConfig.active = config.active
-					newExternalNotificationConfig.output = Int32(config.output)
-					newExternalNotificationConfig.outputBuzzer = Int32(config.outputBuzzer)
-					newExternalNotificationConfig.outputVibra = Int32(config.outputVibra)
-					newExternalNotificationConfig.outputMilliseconds = Int32(config.outputMs)
-					newExternalNotificationConfig.nagTimeout = Int32(config.nagTimeout)
+					newExternalNotificationConfig.output = Int32(truncatingIfNeeded: config.output)
+					newExternalNotificationConfig.outputBuzzer = Int32(truncatingIfNeeded: config.outputBuzzer)
+					newExternalNotificationConfig.outputVibra = Int32(truncatingIfNeeded: config.outputVibra)
+					newExternalNotificationConfig.outputMilliseconds = Int32(truncatingIfNeeded: config.outputMs)
+					newExternalNotificationConfig.nagTimeout = Int32(truncatingIfNeeded: config.nagTimeout)
 					newExternalNotificationConfig.useI2SAsBuzzer = config.useI2SAsBuzzer
 					fetchedNode[0].externalNotificationConfig = newExternalNotificationConfig
 				} else {
@@ -1366,14 +1535,14 @@ extension MeshPackets {
 					fetchedNode[0].externalNotificationConfig?.alertMessageBuzzer = config.alertMessageBuzzer
 					fetchedNode[0].externalNotificationConfig?.alertMessageVibra = config.alertMessageVibra
 					fetchedNode[0].externalNotificationConfig?.active = config.active
-					fetchedNode[0].externalNotificationConfig?.output = Int32(config.output)
-					fetchedNode[0].externalNotificationConfig?.outputBuzzer = Int32(config.outputBuzzer)
-					fetchedNode[0].externalNotificationConfig?.outputVibra = Int32(config.outputVibra)
-					fetchedNode[0].externalNotificationConfig?.outputMilliseconds = Int32(config.outputMs)
-					fetchedNode[0].externalNotificationConfig?.nagTimeout = Int32(config.nagTimeout)
+					fetchedNode[0].externalNotificationConfig?.output = Int32(truncatingIfNeeded: config.output)
+					fetchedNode[0].externalNotificationConfig?.outputBuzzer = Int32(truncatingIfNeeded: config.outputBuzzer)
+					fetchedNode[0].externalNotificationConfig?.outputVibra = Int32(truncatingIfNeeded: config.outputVibra)
+					fetchedNode[0].externalNotificationConfig?.outputMilliseconds = Int32(truncatingIfNeeded: config.outputMs)
+					fetchedNode[0].externalNotificationConfig?.nagTimeout = Int32(truncatingIfNeeded: config.nagTimeout)
 					fetchedNode[0].externalNotificationConfig?.useI2SAsBuzzer = config.useI2SAsBuzzer
 				}
-				if sessionPasskey != nil {
+				if let sessionPasskey, !sessionPasskey.isEmpty {
 					fetchedNode[0].sessionPasskey = sessionPasskey
 					fetchedNode[0].sessionExpiration = Date().addingTimeInterval(300)
 				}
@@ -1388,7 +1557,7 @@ extension MeshPackets {
 		}
 	}
 	
-	func upsertNeighborInfoModuleConfigPacket(config: ModuleConfig.NeighborInfoConfig, nodeNum: Int64, sessionPasskey: Data? = Data()) {
+	func upsertNeighborInfoModuleConfigPacket(config: ModuleConfig.NeighborInfoConfig, nodeNum: Int64, sessionPasskey: Data? = nil) {
 
 		let logString = String.localizedStringWithFormat("Neighbor Info config received: %@".localized, String(nodeNum))
 		Logger.data.info("🏘️ \(logString, privacy: .public)")
@@ -1403,15 +1572,15 @@ extension MeshPackets {
 					let newConfig = NeighborInfoConfigEntity()
 					modelContext.insert(newConfig)
 					newConfig.enabled = config.enabled
-					newConfig.updateInterval = Int32(config.updateInterval)
+					newConfig.updateInterval = Int32(truncatingIfNeeded: config.updateInterval)
 					newConfig.transmitOverLora = config.transmitOverLora
 					fetchedNode[0].neighborInfoConfig = newConfig
 				} else {
 					fetchedNode[0].neighborInfoConfig?.enabled = config.enabled
-					fetchedNode[0].neighborInfoConfig?.updateInterval = Int32(config.updateInterval)
+					fetchedNode[0].neighborInfoConfig?.updateInterval = Int32(truncatingIfNeeded: config.updateInterval)
 					fetchedNode[0].neighborInfoConfig?.transmitOverLora = config.transmitOverLora
 				}
-				if sessionPasskey != nil {
+				if let sessionPasskey, !sessionPasskey.isEmpty {
 					fetchedNode[0].sessionPasskey = sessionPasskey
 					fetchedNode[0].sessionExpiration = Date().addingTimeInterval(300)
 				}
@@ -1426,7 +1595,7 @@ extension MeshPackets {
 		}
 	}
 
-	func upsertPaxCounterModuleConfigPacket(config: ModuleConfig.PaxcounterConfig, nodeNum: Int64, sessionPasskey: Data? = Data()) {
+	func upsertPaxCounterModuleConfigPacket(config: ModuleConfig.PaxcounterConfig, nodeNum: Int64, sessionPasskey: Data? = nil) {
 		
 		let logString = String.localizedStringWithFormat("PAX Counter config received: %@".localized, String(nodeNum))
 		Logger.data.info("🧑‍🤝‍🧑 \(logString, privacy: .public)")
@@ -1442,17 +1611,17 @@ extension MeshPackets {
 					let newPaxCounterConfig = PaxCounterConfigEntity()
 					modelContext.insert(newPaxCounterConfig)
 					newPaxCounterConfig.enabled = config.enabled
-					newPaxCounterConfig.updateInterval = Int32(config.paxcounterUpdateInterval)
+					newPaxCounterConfig.updateInterval = Int32(truncatingIfNeeded: config.paxcounterUpdateInterval)
 					newPaxCounterConfig.wifiThreshold = config.wifiThreshold
 					newPaxCounterConfig.bleThreshold = config.bleThreshold
 					fetchedNode[0].paxCounterConfig = newPaxCounterConfig
 				} else {
 					fetchedNode[0].paxCounterConfig?.enabled = config.enabled
-					fetchedNode[0].paxCounterConfig?.updateInterval = Int32(config.paxcounterUpdateInterval)
+					fetchedNode[0].paxCounterConfig?.updateInterval = Int32(truncatingIfNeeded: config.paxcounterUpdateInterval)
 					fetchedNode[0].paxCounterConfig?.wifiThreshold = config.wifiThreshold
 					fetchedNode[0].paxCounterConfig?.bleThreshold = config.bleThreshold
 				}
-				if sessionPasskey != nil {
+				if let sessionPasskey, !sessionPasskey.isEmpty {
 					fetchedNode[0].sessionPasskey = sessionPasskey
 					fetchedNode[0].sessionExpiration = Date().addingTimeInterval(300)
 				}
@@ -1467,7 +1636,7 @@ extension MeshPackets {
 		}
 	}
 
-	func upsertRtttlConfigPacket(ringtone: String, nodeNum: Int64, sessionPasskey: Data? = Data()) {
+	func upsertRtttlConfigPacket(ringtone: String, nodeNum: Int64, sessionPasskey: Data? = nil) {
 		
 		let logString = String.localizedStringWithFormat("RTTTL Ringtone config received: %@".localized, String(nodeNum))
 		Logger.data.info("⛰️ \(logString, privacy: .public)")
@@ -1487,7 +1656,7 @@ extension MeshPackets {
 				} else {
 					fetchedNode[0].rtttlConfig?.ringtone = ringtone
 				}
-				if sessionPasskey != nil {
+				if let sessionPasskey, !sessionPasskey.isEmpty {
 					fetchedNode[0].sessionPasskey = sessionPasskey
 					fetchedNode[0].sessionExpiration = Date().addingTimeInterval(300)
 				}
@@ -1502,7 +1671,7 @@ extension MeshPackets {
 		}
 	}
 
-	func upsertMqttModuleConfigPacket(config: ModuleConfig.MQTTConfig, nodeNum: Int64, sessionPasskey: Data? = Data()) {
+	func upsertMqttModuleConfigPacket(config: ModuleConfig.MQTTConfig, nodeNum: Int64, sessionPasskey: Data? = nil) {
 		
 		let logString = String.localizedStringWithFormat("MQTT module config received: %@".localized, String(nodeNum))
 		Logger.data.info("🌉 \(logString, privacy: .public)")
@@ -1528,8 +1697,8 @@ extension MeshPackets {
 					newMQTTConfig.tlsEnabled = config.tlsEnabled
 					newMQTTConfig.mapReportingEnabled = config.mapReportingEnabled
 					newMQTTConfig.mapReportingShouldReportLocation = config.mapReportSettings.shouldReportLocation
-					newMQTTConfig.mapPositionPrecision = Int32(config.mapReportSettings.positionPrecision)
-					newMQTTConfig.mapPublishIntervalSecs = Int32(config.mapReportSettings.publishIntervalSecs)
+					newMQTTConfig.mapPositionPrecision = Int32(truncatingIfNeeded: config.mapReportSettings.positionPrecision)
+					newMQTTConfig.mapPublishIntervalSecs = Int32(truncatingIfNeeded: config.mapReportSettings.publishIntervalSecs)
 					fetchedNode[0].mqttConfig = newMQTTConfig
 				} else {
 					fetchedNode[0].mqttConfig?.enabled = config.enabled
@@ -1542,10 +1711,11 @@ extension MeshPackets {
 					fetchedNode[0].mqttConfig?.jsonEnabled = config.jsonEnabled
 					fetchedNode[0].mqttConfig?.tlsEnabled = config.tlsEnabled
 					fetchedNode[0].mqttConfig?.mapReportingEnabled = config.mapReportingEnabled
-					fetchedNode[0].mqttConfig?.mapPositionPrecision = Int32(config.mapReportSettings.positionPrecision)
-					fetchedNode[0].mqttConfig?.mapPublishIntervalSecs = Int32(config.mapReportSettings.publishIntervalSecs)
+					fetchedNode[0].mqttConfig?.mapReportingShouldReportLocation = config.mapReportSettings.shouldReportLocation
+					fetchedNode[0].mqttConfig?.mapPositionPrecision = Int32(truncatingIfNeeded: config.mapReportSettings.positionPrecision)
+					fetchedNode[0].mqttConfig?.mapPublishIntervalSecs = Int32(truncatingIfNeeded: config.mapReportSettings.publishIntervalSecs)
 				}
-				if sessionPasskey != nil {
+				if let sessionPasskey, !sessionPasskey.isEmpty {
 					fetchedNode[0].sessionPasskey = sessionPasskey
 					fetchedNode[0].sessionExpiration = Date().addingTimeInterval(300)
 				}
@@ -1560,7 +1730,7 @@ extension MeshPackets {
 		}
 	}
 
-	func upsertRangeTestModuleConfigPacket(config: ModuleConfig.RangeTestConfig, nodeNum: Int64, sessionPasskey: Data? = Data()) {
+	func upsertRangeTestModuleConfigPacket(config: ModuleConfig.RangeTestConfig, nodeNum: Int64, sessionPasskey: Data? = nil) {
 		
 		let logString = String.localizedStringWithFormat("Range Test module config received: %@".localized, String(nodeNum))
 		Logger.data.info("⛰️ \(logString, privacy: .public)")
@@ -1575,16 +1745,16 @@ extension MeshPackets {
 				if fetchedNode[0].rangeTestConfig == nil {
 					let newRangeTestConfig = RangeTestConfigEntity()
 					modelContext.insert(newRangeTestConfig)
-					newRangeTestConfig.sender = Int32(config.sender)
+					newRangeTestConfig.sender = Int32(truncatingIfNeeded: config.sender)
 					newRangeTestConfig.enabled = config.enabled
 					newRangeTestConfig.save = config.save
 					fetchedNode[0].rangeTestConfig = newRangeTestConfig
 				} else {
-					fetchedNode[0].rangeTestConfig?.sender = Int32(config.sender)
+					fetchedNode[0].rangeTestConfig?.sender = Int32(truncatingIfNeeded: config.sender)
 					fetchedNode[0].rangeTestConfig?.enabled = config.enabled
 					fetchedNode[0].rangeTestConfig?.save = config.save
 				}
-				if sessionPasskey != nil {
+				if let sessionPasskey, !sessionPasskey.isEmpty {
 					fetchedNode[0].sessionPasskey = sessionPasskey
 					fetchedNode[0].sessionExpiration = Date().addingTimeInterval(300)
 				}
@@ -1599,7 +1769,7 @@ extension MeshPackets {
 		}
 	}
 
-	func upsertSerialModuleConfigPacket(config: ModuleConfig.SerialConfig, nodeNum: Int64, sessionPasskey: Data? = Data()) {
+	func upsertSerialModuleConfigPacket(config: ModuleConfig.SerialConfig, nodeNum: Int64, sessionPasskey: Data? = nil) {
 		
 		let logString = String.localizedStringWithFormat("Serial module config received: %@".localized, String(nodeNum))
 		Logger.data.info("🤖 \(logString, privacy: .public)")
@@ -1616,22 +1786,22 @@ extension MeshPackets {
 					modelContext.insert(newSerialConfig)
 					newSerialConfig.enabled = config.enabled
 					newSerialConfig.echo = config.echo
-					newSerialConfig.rxd = Int32(config.rxd)
-					newSerialConfig.txd = Int32(config.txd)
+					newSerialConfig.rxd = Int32(truncatingIfNeeded: config.rxd)
+					newSerialConfig.txd = Int32(truncatingIfNeeded: config.txd)
 					newSerialConfig.baudRate = Int32(config.baud.rawValue)
-					newSerialConfig.timeout = Int32(config.timeout)
+					newSerialConfig.timeout = Int32(truncatingIfNeeded: config.timeout)
 					newSerialConfig.mode = Int32(config.mode.rawValue)
 					fetchedNode[0].serialConfig = newSerialConfig
 				} else {
 					fetchedNode[0].serialConfig?.enabled = config.enabled
 					fetchedNode[0].serialConfig?.echo = config.echo
-					fetchedNode[0].serialConfig?.rxd = Int32(config.rxd)
-					fetchedNode[0].serialConfig?.txd = Int32(config.txd)
+					fetchedNode[0].serialConfig?.rxd = Int32(truncatingIfNeeded: config.rxd)
+					fetchedNode[0].serialConfig?.txd = Int32(truncatingIfNeeded: config.txd)
 					fetchedNode[0].serialConfig?.baudRate = Int32(config.baud.rawValue)
-					fetchedNode[0].serialConfig?.timeout = Int32(config.timeout)
+					fetchedNode[0].serialConfig?.timeout = Int32(truncatingIfNeeded: config.timeout)
 					fetchedNode[0].serialConfig?.mode = Int32(config.mode.rawValue)
 				}
-				if sessionPasskey != nil {
+				if let sessionPasskey, !sessionPasskey.isEmpty {
 					fetchedNode[0].sessionPasskey = sessionPasskey
 					fetchedNode[0].sessionExpiration = Date().addingTimeInterval(300)
 				}
@@ -1647,7 +1817,7 @@ extension MeshPackets {
 		}
 	}
 
-	func upsertStatusMessageModuleConfigPacket(config: ModuleConfig.StatusMessageConfig, nodeNum: Int64, sessionPasskey: Data? = Data()) {
+	func upsertStatusMessageModuleConfigPacket(config: ModuleConfig.StatusMessageConfig, nodeNum: Int64, sessionPasskey: Data? = nil) {
 
 		let logString = String.localizedStringWithFormat("Status Message module config received: %@".localized, String(nodeNum))
 		Logger.data.info("📬 \(logString, privacy: .public)")
@@ -1666,7 +1836,11 @@ extension MeshPackets {
 				} else {
 					fetchedNode[0].statusMessageConfig?.nodeStatus = config.nodeStatus
 				}
-				if sessionPasskey != nil {
+				// The firmware broadcasts the configured value, so mirror it into the live
+				// status too — displays prefer the live field and would otherwise show the
+				// old status until the next broadcast arrives.
+				fetchedNode[0].nodeStatus = config.nodeStatus.isEmpty ? nil : config.nodeStatus
+				if let sessionPasskey, !sessionPasskey.isEmpty {
 					fetchedNode[0].sessionPasskey = sessionPasskey
 					fetchedNode[0].sessionExpiration = Date().addingTimeInterval(300)
 				}
@@ -1712,7 +1886,7 @@ extension MeshPackets {
 		}
 	}
 
-	func upsertStoreForwardModuleConfigPacket(config: ModuleConfig.StoreForwardConfig, nodeNum: Int64, sessionPasskey: Data? = Data()) {
+	func upsertStoreForwardModuleConfigPacket(config: ModuleConfig.StoreForwardConfig, nodeNum: Int64, sessionPasskey: Data? = nil) {
 		
 		let logString = String.localizedStringWithFormat("Store & Forward module config received: %@".localized, String(nodeNum))
 		Logger.data.info("📬 \(logString, privacy: .public)")
@@ -1729,19 +1903,22 @@ extension MeshPackets {
 					modelContext.insert(newConfig)
 					newConfig.enabled = config.enabled
 					newConfig.heartbeat = config.heartbeat
-					newConfig.records = Int32(config.records)
-					newConfig.historyReturnMax = Int32(config.historyReturnMax)
-					newConfig.historyReturnWindow = Int32(config.historyReturnWindow)
+					newConfig.records = Int32(truncatingIfNeeded: config.records)
+					newConfig.historyReturnMax = Int32(truncatingIfNeeded: config.historyReturnMax)
+					newConfig.historyReturnWindow = Int32(truncatingIfNeeded: config.historyReturnWindow)
 					newConfig.isRouter = config.isServer
 					fetchedNode[0].storeForwardConfig = newConfig
 				} else {
 					fetchedNode[0].storeForwardConfig?.enabled = config.enabled
 					fetchedNode[0].storeForwardConfig?.heartbeat = config.heartbeat
-					fetchedNode[0].storeForwardConfig?.records = Int32(config.records)
-					fetchedNode[0].storeForwardConfig?.historyReturnMax = Int32(config.historyReturnMax)
-					fetchedNode[0].storeForwardConfig?.historyReturnWindow = Int32(config.historyReturnWindow)
+					fetchedNode[0].storeForwardConfig?.records = Int32(truncatingIfNeeded: config.records)
+					fetchedNode[0].storeForwardConfig?.historyReturnMax = Int32(truncatingIfNeeded: config.historyReturnMax)
+					fetchedNode[0].storeForwardConfig?.historyReturnWindow = Int32(truncatingIfNeeded: config.historyReturnWindow)
+					// Refresh the server flag too, otherwise toggling server mode on the device is never
+					// reflected after the first sync and the device-profile export keeps writing the old value.
+					fetchedNode[0].storeForwardConfig?.isRouter = config.isServer
 				}
-				if sessionPasskey != nil {
+				if let sessionPasskey, !sessionPasskey.isEmpty {
 					fetchedNode[0].sessionPasskey = sessionPasskey
 					fetchedNode[0].sessionExpiration = Date().addingTimeInterval(300)
 				}
@@ -1756,7 +1933,7 @@ extension MeshPackets {
 		}
 	}
 
-	func upsertTelemetryModuleConfigPacket(config: ModuleConfig.TelemetryConfig, nodeNum: Int64, sessionPasskey: Data? = Data()) {
+	func upsertTelemetryModuleConfigPacket(config: ModuleConfig.TelemetryConfig, nodeNum: Int64, sessionPasskey: Data? = nil) {
 		
 		let logString = String.localizedStringWithFormat("Telemetry module config received: %@".localized, String(nodeNum))
 		Logger.data.info("📈 \(logString, privacy: .public)")
@@ -1796,7 +1973,7 @@ extension MeshPackets {
 					fetchedNode[0].telemetryConfig?.powerUpdateInterval = Int32(truncatingIfNeeded: config.powerUpdateInterval)
 					fetchedNode[0].telemetryConfig?.powerScreenEnabled = config.powerScreenEnabled
 				}
-				if sessionPasskey != nil {
+				if let sessionPasskey, !sessionPasskey.isEmpty {
 					fetchedNode[0].sessionPasskey = sessionPasskey
 					fetchedNode[0].sessionExpiration = Date().addingTimeInterval(300)
 				}
@@ -1813,7 +1990,7 @@ extension MeshPackets {
 		}
 	}
 
-	func upsertTAKModuleConfigPacket(config: ModuleConfig.TAKConfig, nodeNum: Int64, sessionPasskey: Data? = Data()) {
+	func upsertTAKModuleConfigPacket(config: ModuleConfig.TAKConfig, nodeNum: Int64, sessionPasskey: Data? = nil) {
 
 		let logString = String.localizedStringWithFormat("TAK module config received: %@".localized, String(nodeNum))
 		Logger.data.info("🎯 \(logString, privacy: .public)")
@@ -1834,7 +2011,7 @@ extension MeshPackets {
 					fetchedNode[0].takConfig?.team = Int32(config.team.rawValue)
 					fetchedNode[0].takConfig?.role = Int32(config.role.rawValue)
 				}
-				if sessionPasskey != nil {
+				if let sessionPasskey, !sessionPasskey.isEmpty {
 					fetchedNode[0].sessionPasskey = sessionPasskey
 					fetchedNode[0].sessionExpiration = Date().addingTimeInterval(300)
 				}
@@ -1846,60 +2023,6 @@ extension MeshPackets {
 		} catch {
 			let nsError = error as NSError
 			Logger.data.error("💥 [TAKConfigEntity] Fetching node for core data failed: \(nsError, privacy: .public)")
-		}
-	}
-
-	func upsertTrafficManagementModuleConfigPacket(config: ModuleConfig.TrafficManagementConfig, nodeNum: Int64, sessionPasskey: Data? = Data()) {
-
-		let logString = String.localizedStringWithFormat("Traffic Management module config received: %@".localized, String(nodeNum))
-		Logger.data.info("🚦 \(logString, privacy: .public)")
-
-		let fetchNum = Int64(nodeNum)
-		var fetchNodeInfoRequest = FetchDescriptor<NodeInfoEntity>(predicate: #Predicate<NodeInfoEntity> { $0.num == fetchNum })
-		fetchNodeInfoRequest.fetchLimit = 1
-		do {
-			let fetchedNode = try modelContext.fetch(fetchNodeInfoRequest)
-			if !fetchedNode.isEmpty {
-				let entity: TrafficManagementConfigEntity
-				if let existing = fetchedNode[0].trafficManagementConfig {
-					entity = existing
-				} else {
-					entity = TrafficManagementConfigEntity()
-					modelContext.insert(entity)
-					fetchedNode[0].trafficManagementConfig = entity
-				}
-
-				// 2.8 schema dropped the per-feature boolean flags and the
-				// precision-bits / hop-management fields. Each feature is now enabled
-				// implicitly by a non-zero value, so derive the stored booleans (still
-				// used by the config UI) from the incoming interval/threshold values.
-				let positionDedup = config.positionMinIntervalSecs > 0
-				let nodeinfoDirect = config.nodeinfoDirectResponseMaxHops > 0
-				let rateLimit = config.rateLimitWindowSecs > 0 || config.rateLimitMaxPackets > 0
-				let dropUnknown = config.unknownPacketThreshold > 0
-
-				entity.enabled = positionDedup || nodeinfoDirect || rateLimit || dropUnknown
-				entity.positionDedupEnabled = positionDedup
-				entity.positionMinIntervalSecs = Int32(config.positionMinIntervalSecs)
-				entity.nodeinfoDirectResponse = nodeinfoDirect
-				entity.nodeinfoDirectResponseMaxHops = Int32(config.nodeinfoDirectResponseMaxHops)
-				entity.rateLimitEnabled = rateLimit
-				entity.rateLimitWindowSecs = Int32(config.rateLimitWindowSecs)
-				entity.rateLimitMaxPackets = Int32(config.rateLimitMaxPackets)
-				entity.dropUnknownEnabled = dropUnknown
-				entity.unknownPacketThreshold = Int32(config.unknownPacketThreshold)
-				if sessionPasskey != nil {
-					fetchedNode[0].sessionPasskey = sessionPasskey
-					fetchedNode[0].sessionExpiration = Date().addingTimeInterval(300)
-				}
-				savePendingChanges()
-				Logger.data.info("💾 [TrafficManagementConfigEntity] Updated for node: \(nodeNum.toHex(), privacy: .public)")
-			} else {
-				Logger.data.error("💥 [TrafficManagementConfigEntity] No Nodes found in local database matching node \(nodeNum.toHex(), privacy: .public) unable to save Traffic Management Module Config")
-			}
-		} catch {
-			let nsError = error as NSError
-			Logger.data.error("💥 [TrafficManagementConfigEntity] Fetching node for core data failed: \(nsError, privacy: .public)")
 		}
 	}
 }

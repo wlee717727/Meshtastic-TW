@@ -9,8 +9,25 @@ class Router: ObservableObject {
 	@Published
 	var selectedTab: NavigationState.Tab
 
+	/// Why a map file handed to the app (Open In, AirDrop, Files) could not be imported, for the
+	/// main window to show. Nil when there is nothing to say.
+	@Published
+	var mapImportError: String?
+
+	/// Transient deep-link *command* for the Messages tab (carries the channelId/userNum payload).
+	/// Set by `route(url:)` / restoration and consumed exactly once by the Messages view, which
+	/// resolves it into a selected conversation and then clears it. Kept separate from
+	/// `messagesSection` so the one-shot payload never reaches the sidebar selection and so a later
+	/// tab re-appear can't re-resolve it and snap the user back into the notified conversation.
 	@Published
 	var messagesState: MessagesNavigationState?
+
+	/// Durable, payload-free Messages sidebar/section selection (`.channels()` / `.directMessages()`
+	/// / nil). Drives the sidebar `List` selection and the content column. Because it only ever
+	/// holds payload-free values it always matches a sidebar row, keeping the collapsed
+	/// `NavigationSplitView` back stack intact. Survives across tab switches; reset by `popToRoot`.
+	@Published
+	var messagesSection: MessagesNavigationState?
 
 	@Published
 	var mapState: MapNavigationState?
@@ -18,8 +35,41 @@ class Router: ObservableObject {
 	@Published
 	var settingsPath: [SettingsNavigationState] = []
 
+	/// The control a search result asked for, cleared by the screen that honours it.
+	/// Separate from `settingsPath` because the path is also how deep links and restored
+	/// state name a screen, and neither singles out a control.
+	///
+	/// Set it through `navigate(toSetting:focusing:)` rather than directly: a request
+	/// left behind by navigation that never reached the screen owning that field would
+	/// be picked up later by whichever screen does own it.
+	@Published
+	private(set) var settingsFieldFocus: FieldIdentity?
+
+	/// Opens a settings screen, optionally asking it to single out one control.
+	/// Any earlier request is dropped, so only the most recent navigation can scroll.
+	func navigate(toSetting setting: SettingsNavigationState, focusing field: FieldIdentity? = nil) {
+		settingsFieldFocus = field
+		settingsPath = [setting]
+	}
+
+	/// Called by the screen that honoured the request, and by any navigation that did
+	/// not come from a search result.
+	func clearSettingsFieldFocus() {
+		settingsFieldFocus = nil
+	}
+
 	@Published
 	var discoveryShowHistory: Bool = false
+
+	/// A connect link waiting for the person to confirm. The main window asks once onboarding is
+	/// out of the way, and clears it either way.
+	@Published
+	var connectLinkRequest: ConnectLink?
+
+	/// A TCP radio, as `host:port`, that a confirmed connect link asked Connect to connect to.
+	/// Connect clears it when it starts.
+	@Published
+	var pendingTCPConnection: String?
 
 	/// Computed property that assembles the individual per-tab properties into a `NavigationState`.
 	/// Provided for backward compatibility (e.g. tests) and convenience.
@@ -36,18 +86,32 @@ class Router: ObservableObject {
 		set {
 			selectedTab = newValue.selectedTab
 			messagesState = newValue.messages
+			messagesSection = newValue.messages?.sidebarSection
 			selectedNodeNum = newValue.nodeListSelectedNodeNum
 			mapState = newValue.map
 			if let setting = newValue.settings {
 				settingsPath = [setting]
+				settingsFieldFocus = nil
 			} else {
 				settingsPath = []
+				settingsFieldFocus = nil
 			}
 		}
 	}
 
 	/// The currently selected node in the NavigationSplitView detail pane.
-	@Published var selectedNodeNum: Int64?
+	@Published var selectedNodeNum: Int64? {
+		// A widget's request to open a node's Environment Metrics Log is for that node only:
+		// moving to another node, or to none, drops it, so a later visit opens plain details.
+		didSet {
+			if environmentLogNodeNum != nil, environmentLogNodeNum != selectedNodeNum {
+				environmentLogNodeNum = nil
+			}
+		}
+	}
+	/// A node whose Environment Metrics Log should open on top of its details, from the
+	/// Telemetry widget. Node details clears it once it has pushed the log.
+	@Published var environmentLogNodeNum: Int64?
 
 	// MARK: Node Object ID Cache
 
@@ -89,12 +153,14 @@ class Router: ObservableObject {
 	) {
 		self.selectedTab = navigationState.selectedTab
 		self.messagesState = navigationState.messages
+		self.messagesSection = navigationState.messages?.sidebarSection
 		if let num = navigationState.nodeListSelectedNodeNum {
 			self.selectedNodeNum = num
 		}
 		self.mapState = navigationState.map
 		if let setting = navigationState.settings {
 			self.settingsPath = [setting]
+			settingsFieldFocus = nil
 		}
 
 		$selectedTab.sink { tab in
@@ -102,8 +168,16 @@ class Router: ObservableObject {
 		}.store(in: &cancellables)
 	}
 
+	/// A `meshtastic:` link the router handles: `meshtastic:///<path>`, or `meshtastic://meshtastic/<path>`
+	/// as firmware and provisioning tools print them. Contact and channel links are handled first.
+	nonisolated static func isRoutable(_ url: URL) -> Bool {
+		guard url.scheme?.lowercased() == "meshtastic" else { return false }
+		let host = url.host ?? ""
+		return host.isEmpty || host.lowercased() == "meshtastic"
+	}
+
 	func route(url: URL) {
-		guard url.scheme == "meshtastic" else {
+		guard url.scheme?.lowercased() == "meshtastic" else {
 			Logger.services.error("🛣 [App] Received routing URL \(url, privacy: .public) with invalid scheme. Ignoring route.")
 			return
 		}
@@ -116,6 +190,8 @@ class Router: ObservableObject {
 			routeMessages(components)
 		} else if components.path == "/connect" {
 			selectedTab = .connect
+		} else if components.path == "/connections" {
+			routeConnections(components)
 		} else if components.path == "/nodes" {
 			routeNodes(components)
 		} else if components.path == "/map" {
@@ -154,6 +230,18 @@ class Router: ObservableObject {
 		}
 		selectedTab = .messages
 		messagesState = state
+		messagesSection = state?.sidebarSection
+	}
+
+	/// A connect link. A good one waits for the person to confirm; one with a missing, malformed or
+	/// unknown address opens Connect without connecting.
+	private func routeConnections(_ components: URLComponents) {
+		guard let link = ConnectLink.parse(components) else {
+			Logger.services.warning("🛣 [App] Connect link has no usable address; opening Connect")
+			selectedTab = .connect
+			return
+		}
+		connectLinkRequest = link
 	}
 
 	private func routeNodes(_ components: URLComponents) {
@@ -162,11 +250,15 @@ class Router: ObservableObject {
 			.value
 			.flatMap(Int64.init)
 
+		let metrics = components.queryItems?.first(where: { $0.name == "metrics" })?.value
+
 		selectedTab = .nodes
 		if let nodeId {
 			selectedNodeNum = nodeId
+			environmentLogNodeNum = metrics == "environment" ? nodeId : nil
 		} else {
 			selectedNodeNum = nil
+			environmentLogNodeNum = nil
 		}
 	}
 
@@ -180,18 +272,59 @@ class Router: ObservableObject {
 		switch tab {
 		case .messages:
 			messagesState = nil
+			messagesSection = nil
 		case .nodes:
 			selectedNodeNum = nil
+			environmentLogNodeNum = nil
 		case .map:
 			mapState = nil
 		case .settings:
 			settingsPath = []
+			settingsFieldFocus = nil
 		default:
 			break
 		}
 	}
 
+	/// Drops every detail stack in this window. Leaves `selectedTab` alone so a
+	/// store reset can unmount doomed model objects without dragging every
+	/// window onto the same tab.
+	func popAllStacks() {
+		popToRoot(tab: .messages)
+		popToRoot(tab: .nodes)
+		popToRoot(tab: .map)
+		popToRoot(tab: .settings)
+		discoveryShowHistory = false
+	}
+
+	/// `meshtastic:///map?spatial=1[&nodenum=N]` asks for the spatial map volume. On visionOS that is
+	/// the whole route: the main window opens the volume and stays on its tab. Elsewhere there is no
+	/// volume and the URL routes like `/map`.
+	@Published private(set) var spatialMapRequest: SpatialMapOpenRequest?
+
+	func claimSpatialMapRequest() -> SpatialMapOpenRequest? {
+		guard let spatialMapRequest else { return nil }
+		self.spatialMapRequest = nil
+		return spatialMapRequest
+	}
+
+	nonisolated static func spatialMapRequest(in components: URLComponents) -> SpatialMapOpenRequest? {
+		let spatial = components.queryItems?.first(where: { $0.name == "spatial" })?.value
+		guard spatial == "1" || spatial == "true" else { return nil }
+		let nodeNum = components.queryItems?
+			.first(where: { $0.name == "nodenum" })?
+			.value
+			.flatMap(Int64.init)
+		return SpatialMapOpenRequest(nodeNum: nodeNum)
+	}
+
 	private func routeMap(_ components: URLComponents) {
+		#if os(visionOS)
+		if let request = Self.spatialMapRequest(in: components) {
+			spatialMapRequest = request
+			return
+		}
+		#endif
 		let nodeId = components.queryItems?
 			.first(where: { $0.name == "nodenum" })?
 			.value
@@ -200,14 +333,64 @@ class Router: ObservableObject {
 			.first(where: { $0.name == "waypointId" })?
 			.value
 			.flatMap(Int64.init)
+		let traceRouteId = components.queryItems?
+			.first(where: { $0.name == "tracerouteId" })?
+			.value
+			.flatMap(Int64.init)
+
+		// `coverage=1` opens the coverage estimate form for the node.
+		let wantsCoverage = components.queryItems?.contains { $0.name == "coverage" && $0.value == "1" } == true
 
 		selectedTab = .map
-		mapState = if let nodeId {
+		mapState = if let nodeId, wantsCoverage {
+			.coverageEstimate(nodeId)
+		} else if let nodeId {
 			.selectedNode(nodeId)
 		} else if let waypointId {
 			.waypoint(waypointId)
+		} else if let traceRouteId {
+			.traceRoute(traceRouteId)
 		} else {
 			nil
+		}
+	}
+
+	/// Imports a GeoJSON, KML or KMZ map overlay handed to the app as a file URL — e.g. via "Open in Meshtastic"
+	/// from the Share Sheet, the Files app, or a drag-and-drop — reusing the same pipeline as the
+	/// in-app file picker. Called from `onOpenURL` for file URLs, which is a distinct path from
+	/// `route(url:)` (that only handles `meshtastic://` scheme URLs).
+	func importMapFile(url: URL) {
+		if OfflineMapImportValidator.format(for: url) != nil {
+			importOfflineMap(url: url)
+			return
+		}
+		selectedTab = .map
+
+		Task {
+			do {
+				let metadata = try await MapDataManager.shared.processUploadedFile(from: url)
+				Logger.services.info("🗺️ [App] Imported '\(metadata.originalName, privacy: .public)' (\(metadata.overlayCount, privacy: .public) overlays) via Open In.")
+			} catch {
+				Logger.services.error("🗺️ [App] Open In map import failed: \(error.localizedDescription, privacy: .public)")
+				mapImportError = error.localizedDescription
+			}
+		}
+	}
+
+	/// Imports an offline basemap handed to the app through Files, AirDrop, or Open In.
+	func importOfflineMap(url: URL) {
+		selectedTab = .map
+		let hasAccess = url.startAccessingSecurityScopedResource()
+		Task { @MainActor in
+			defer {
+				if hasAccess { url.stopAccessingSecurityScopedResource() }
+			}
+			do {
+				let region = try await OfflineMapManager.shared.importOfflineMap(from: url)
+				Logger.services.info("🗺️ [Offline] Imported '\(region.name, privacy: .private)' via Open In.")
+			} catch {
+				Logger.services.error("🗺️ [Offline] Map archive import failed: \(error.localizedDescription, privacy: .private)")
+			}
 		}
 	}
 
@@ -223,12 +406,65 @@ class Router: ObservableObject {
 		selectedTab = .settings
 		if let settingFromPath {
 			settingsPath = [settingFromPath]
+			settingsFieldFocus = nil
 		} else {
 			settingsPath = []
+			settingsFieldFocus = nil
 		}
 
 		if settingFromPath == .localMeshDiscovery && segments.count > 1 && segments[1] == "history" {
 			discoveryShowHistory = true
+		}
+	}
+}
+
+/// The open windows' routers.
+///
+/// A node switch has to pop detail views on every window before it touches the
+/// store, and that pop has to happen in the call, not on a later `onChange`:
+/// the views are still mounted, holding model objects the reset is about to
+/// destroy. Each window registers the router it owns. This does not own a tab.
+///
+/// Not itself main-actor isolated: `AppState` is created and passed into the
+/// packet actor, and a main-actor type cannot live on it. Every method hops
+/// to the main actor before touching a router. The dictionary is only used
+/// from those methods.
+final class SceneRouters: @unchecked Sendable {
+	private var routers: [UUID: Router] = [:]
+	/// Stacks that aren't a router's: the page stack of a panel in the immersive space, whose
+	/// pages hold the same model objects a detail view does.
+	private var stacks: [UUID: @MainActor () -> Void] = [:]
+
+	@MainActor
+	@discardableResult
+	func register(_ router: Router) -> UUID {
+		let id = UUID()
+		routers[id] = router
+		return id
+	}
+
+	/// Registers a stack to pop with the routers' stacks.
+	@MainActor
+	@discardableResult
+	func register(stack popAll: @escaping @MainActor () -> Void) -> UUID {
+		let id = UUID()
+		stacks[id] = popAll
+		return id
+	}
+
+	@MainActor
+	func unregister(_ id: UUID) {
+		routers.removeValue(forKey: id)
+		stacks.removeValue(forKey: id)
+	}
+
+	@MainActor
+	func popAllStacks() {
+		for router in Array(routers.values) {
+			router.popAllStacks()
+		}
+		for popAll in Array(stacks.values) {
+			popAll()
 		}
 	}
 }

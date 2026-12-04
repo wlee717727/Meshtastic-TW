@@ -10,25 +10,11 @@ import MeshtasticProtobufs
 import OSLog
 import SwiftUI
 
-private struct ChannelMessageTimelineCursor: Comparable {
-	let timestamp: Int32
-	let messageId: Int64
 
-	static func < (lhs: ChannelMessageTimelineCursor, rhs: ChannelMessageTimelineCursor) -> Bool {
-		if lhs.timestamp == rhs.timestamp {
-			return lhs.messageId < rhs.messageId
-		}
-		return lhs.timestamp < rhs.timestamp
-	}
-}
-
-private struct ChannelMessageListChangeToken: Equatable {
-	let latest: ChannelMessageTimelineCursor?
-	let count: Int
-}
 
 struct ChannelMessageList: View {
 	@EnvironmentObject var appState: AppState
+	@EnvironmentObject private var router: Router
 	@Environment(\.scenePhase) var scenePhase
 	@Environment(\.modelContext) private var context
 	@EnvironmentObject var accessoryManager: AccessoryManager
@@ -40,17 +26,23 @@ struct ChannelMessageList: View {
 	@State private var messageToHighlight: Int64 = 0
 	@State private var messageLimit: Int = 100
 	@State private var messages: [MessageEntity] = []
+	@State private var bottomScrollRequest = 0
+	@State private var scrollTracker = MessageScrollTracker()
+	@State private var searchQuery = ""
+	@State private var searchMatches: [MessageSearchMatch] = []
+	@State private var currentMatchIndex = -1
+	@State private var searchActor: MessageSearchActor?
 	@State private var previousByID: [Int64: MessageEntity] = [:]
 	@State private var repliesByID: [Int64: MessageEntity] = [:]
 	@State private var tapbacksByReplyID: [Int64: [MessageEntity]] = [:]
 	@State private var hasEarlierMessages = false
-	@State private var latestKnownMessageToken: ChannelMessageListChangeToken?
-	@State private var latestVisibleTapbackCursor: ChannelMessageTimelineCursor?
-	@State private var latestKnownChannelTapbackCursor: ChannelMessageTimelineCursor?
-	@State private var visibleTapbackCount = 0
 	@State private var tapbackTargetMessage: MessageEntity?
 	@State private var tapbackText = ""
 	@FocusState var tapbackFocused: Bool
+
+	/// A conversation whose channel has left the radio. It reads like any other but can't be
+	/// sent to.
+	private var isArchived: Bool { MessageDestination.channel(channel).isArchived }
 
 	init(myInfo: MyInfoEntity, channel: ChannelEntity) {
 		self.myInfo = myInfo
@@ -82,6 +74,12 @@ struct ChannelMessageList: View {
 			}
 			Logger.data.info("📖 [App] All unread messages marked as read.")
 			appState.unreadChannelMessages = myInfo.unreadMessages
+			// Refresh other unread surfaces (CarPlay templates) too. Only when something was
+			// actually marked read: this view reloads on that notification, and an unconditional
+			// post would have it marking read and reloading in a loop.
+			if !readMessageIDs.isEmpty {
+				NotificationCenter.default.post(name: .meshMessagesDidChange, object: nil)
+			}
 		} catch {
 			Logger.data.error("Failed to read messages: \(error.localizedDescription, privacy: .public)")
 		}
@@ -90,18 +88,34 @@ struct ChannelMessageList: View {
 	@MainActor
 	private func loadMessages(markReadAfterLoad: Bool = false) {
 		do {
+			let previousLastID = messages.last?.messageId
+			// Read before the fetch. New rows move the marker, so a later read would
+			// describe the layout this reload is about to change.
+			let followNewMessage = scrollTracker.isNearBottom
 			let fetchedMessages = try fetchMessages(limit: messageLimit + 1)
 			hasEarlierMessages = fetchedMessages.count > messageLimit
 
-			let visibleMessages = Array(fetchedMessages.prefix(messageLimit).reversed())
+			// The ForEach below keys on messageId. The store can transiently hold two
+			// rows with the same messageId (a sent message and its mesh echo, racing
+			// across contexts before the unique constraint merges them) — duplicate
+			// ForEach ids corrupt the List's collection-view diff and crash. Keep the
+			// first occurrence; the merge collapses the rows moments later.
+			let visibleMessages = MessageEntity.deduplicatedByMessageId(
+				Array(fetchedMessages.prefix(messageLimit).reversed())
+			)
 			let previousMessage = hasEarlierMessages ? fetchedMessages[messageLimit] : nil
 
 			messages = visibleMessages
+			if MessageScrollTracker.shouldFollowReload(
+				nearBottomBeforeFetch: followNewMessage,
+				previousLastID: previousLastID,
+				newLastID: visibleMessages.last?.messageId
+			) {
+				bottomScrollRequest &+= 1
+			}
 			previousByID = buildPreviousByID(for: visibleMessages, previousMessage: previousMessage)
 			repliesByID = try fetchReplies(for: visibleMessages)
 			replaceTapbacks(try fetchTapbacks(for: visibleMessages))
-			latestKnownMessageToken = try fetchMessageChangeToken(latestMessage: fetchedMessages.first)
-			latestKnownChannelTapbackCursor = try fetchLatestTapbackCursor()
 
 			if markReadAfterLoad {
 				markMessagesAsRead()
@@ -126,44 +140,10 @@ struct ChannelMessageList: View {
 		return try context.fetch(descriptor)
 	}
 
-	private func fetchMessageChangeToken(latestMessage: MessageEntity? = nil) throws -> ChannelMessageListChangeToken {
-		let latest = try latestMessage ?? fetchMessages(limit: 1).first
-		return ChannelMessageListChangeToken(
-			latest: latest.map(cursor(for:)),
-			count: try fetchMessageCount()
-		)
-	}
 
-	private func fetchMessageCount() throws -> Int {
-		let channelIndex = channel.index
-		let descriptor = FetchDescriptor<MessageEntity>(
-			predicate: #Predicate<MessageEntity> {
-				$0.channel == channelIndex && $0.toUser == nil && $0.isEmoji == false
-			}
-		)
-		return try context.fetchCount(descriptor)
-	}
 
-	private func fetchLatestTapbackCursor() throws -> ChannelMessageTimelineCursor? {
-		let channelIndex = channel.index
-		let isEmoji = true
-		var descriptor = FetchDescriptor<MessageEntity>(
-			predicate: #Predicate<MessageEntity> { message in
-				message.channel == channelIndex && message.toUser == nil && message.isEmoji == isEmoji && message.replyID > 0
-			},
-			sortBy: [
-				SortDescriptor(\MessageEntity.messageTimestamp, order: .reverse),
-				SortDescriptor(\MessageEntity.messageId, order: .reverse)
-			]
-		)
-		descriptor.fetchLimit = 1
-		let fetched: [MessageEntity] = try context.fetch(descriptor)
-		return fetched.first.map(cursor(for:))
-	}
 
-	private func cursor(for message: MessageEntity) -> ChannelMessageTimelineCursor {
-		ChannelMessageTimelineCursor(timestamp: message.messageTimestamp, messageId: message.messageId)
-	}
+
 
 	private func buildPreviousByID(for visibleMessages: [MessageEntity], previousMessage: MessageEntity?) -> [Int64: MessageEntity] {
 		var result: [Int64: MessageEntity] = [:]
@@ -213,52 +193,14 @@ struct ChannelMessageList: View {
 		return try context.fetch(descriptor)
 	}
 
-	@MainActor
-	@discardableResult
-	private func refreshVisibleTapbacks(markReadAfterLoad: Bool) -> Bool {
-		do {
-			let tapbacks = try fetchTapbacks(for: messages)
-			let latestTapbackCursor = tapbacks.map(cursor(for:)).max()
-			guard latestTapbackCursor != latestVisibleTapbackCursor || tapbacks.count != visibleTapbackCount else {
-				return true
-			}
-			replaceTapbacks(tapbacks)
-			if markReadAfterLoad {
-				markMessagesAsRead()
-			}
-			return true
-		} catch {
-			Logger.data.error("Failed to refresh channel message tapbacks: \(error.localizedDescription, privacy: .public)")
-			return false
-		}
-	}
 
-	@MainActor
-	private func refreshIfNeeded() {
-		do {
-			if try fetchMessageChangeToken() != latestKnownMessageToken {
-				loadMessages(markReadAfterLoad: routerIsShowingThisChannel())
-			} else {
-				let latestTapbackCursor = try fetchLatestTapbackCursor()
-				if latestTapbackCursor != latestKnownChannelTapbackCursor {
-					if refreshVisibleTapbacks(markReadAfterLoad: routerIsShowingThisChannel()) {
-						latestKnownChannelTapbackCursor = latestTapbackCursor
-					}
-				}
-			}
-		} catch {
-			Logger.data.error("Failed to refresh channel messages: \(error.localizedDescription, privacy: .public)")
-		}
-	}
 
 	private func replaceTapbacks(_ tapbacks: [MessageEntity]) {
-		latestVisibleTapbackCursor = tapbacks.map(cursor(for:)).max()
-		visibleTapbackCount = tapbacks.count
 		tapbacksByReplyID = Dictionary(grouping: tapbacks, by: \.replyID)
 	}
 
 	private func routerIsShowingThisChannel() -> Bool {
-		guard appState.router.selectedTab == .messages else { return false }
+		guard router.selectedTab == .messages else { return false }
 		return scenePhase == .active
 	}
 
@@ -276,7 +218,7 @@ struct ChannelMessageList: View {
 					isEmoji: true,
 					replyID: target.messageId
 				)
-				await MainActor.run { _ = refreshVisibleTapbacks(markReadAfterLoad: routerIsShowingThisChannel()) }
+				await MainActor.run { loadMessages(markReadAfterLoad: routerIsShowingThisChannel()) }
 			} catch {
 				Logger.services.warning("Failed to send tapback.")
 			}
@@ -288,6 +230,8 @@ struct ChannelMessageList: View {
 	}
 
 	var body: some View {
+		VStack(spacing: 0) {
+		if !searchQuery.isEmpty { searchBar }
 		ScrollViewReader { scrollView in
 			ScrollView {
 				LazyVStack {
@@ -331,48 +275,70 @@ struct ChannelMessageList: View {
 									  }
 									  #endif
 								  }
+							  },
+							  onMessageRetried: {
+								  loadMessages(markReadAfterLoad: routerIsShowingThisChannel())
 							  }
 						  )
 
 					}
 					Color.clear
 						.frame(height: 1)
+						.trackMessageBottomPosition(scrollTracker)
 						.id("bottomAnchor")
 				}
 			}
+			.trackMessageScrollViewport(scrollTracker)
+			.messageBottomScrollPosition(request: bottomScrollRequest, tracker: scrollTracker)
 			.defaultScrollAnchor(.bottom)
 			.defaultScrollAnchorBottomSizeChanges()
-			.scrollDismissesKeyboard(.immediately)
+			.dismissesKeyboardOnScroll()
 			.onAppear {
 				DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-					scrollView.scrollTo("bottomAnchor", anchor: .bottom)
+					if #available(iOS 18.0, macOS 15.0, *) {
+						bottomScrollRequest &+= 1
+					} else {
+						scrollView.scrollTo("bottomAnchor", anchor: .bottom)
+					}
 				}
 			}
 				.task(id: "\(routerIsShowingThisChannel())-\(channel.index)") {
 					let isVisible = routerIsShowingThisChannel()
 					loadMessages(markReadAfterLoad: isVisible)
 					guard isVisible else { return }
+					// Reloads are driven by .meshMessagesDidChange below. This is only a safety
+					// net for a change that somehow saved without one.
 					while !Task.isCancelled {
-						try? await Task.sleep(for: .seconds(5))
+						try? await Task.sleep(for: .seconds(30))
 						guard !Task.isCancelled else { return }
-						refreshIfNeeded()
+						loadMessages(markReadAfterLoad: routerIsShowingThisChannel())
+					}
+			}
+			.onChange(of: bottomScrollRequest) {
+				// On iOS 17, follow the real message row only when loadMessages saw
+				// the reader near the bottom, or after the reader sends a message.
+				if #unavailable(iOS 18.0, macOS 15.0), let lastID = messages.last?.messageId {
+					scrollView.scrollTo(lastID, anchor: .bottom)
 				}
 			}
-			.onChange(of: messages.last?.messageId) {
-				DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-					scrollView.scrollTo("bottomAnchor", anchor: .bottom)
-				}
+			// Message writes happen on the packet actor's own context, which SwiftData does not
+			// propagate here, so the list reloads on the notification that actor posts after a
+			// save. Debounced because a burst of packets saves several times.
+			.onReceive(
+				NotificationCenter.default.publisher(for: .meshMessagesDidChange)
+					.debounce(for: .milliseconds(300), scheduler: DispatchQueue.main)
+			) { _ in
+				loadMessages(markReadAfterLoad: routerIsShowingThisChannel())
 			}
-			// Incoming channel traffic bumps appState.unreadChannelMessages (set in
-			// textMessageAppPacket); refresh on that signal so messages land live instead
-			// of waiting up to 5s for the poll loop in .task above.
-			.onChange(of: appState.unreadChannelMessages) {
-				refreshIfNeeded()
-			}
+			.onChange(of: messageToHighlight) { scrollToHighlighted(scrollView) }
 			.onChange(of: messageFieldFocused) {
 				if messageFieldFocused {
 					DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-						scrollView.scrollTo("bottomAnchor", anchor: .bottom)
+						if #available(iOS 18.0, macOS 15.0, *) {
+							bottomScrollRequest &+= 1
+						} else {
+							scrollView.scrollTo("bottomAnchor", anchor: .bottom)
+						}
 					}
 				}
 			}
@@ -396,20 +362,53 @@ struct ChannelMessageList: View {
 						processTapback()
 					}
 			}
-			TextMessageField(
-				destination: .channel(channel),
-				replyMessageId: $replyMessageId,
-				isFocused: $messageFieldFocused,
-				onMessageSent: { loadMessages(markReadAfterLoad: routerIsShowingThisChannel()) }
-			)
-			.fixedSize(horizontal: false, vertical: true)
+			if isArchived {
+				// Body text rather than a disabled composer, which would read as "not connected
+				// yet" and be skipped by VoiceOver.
+				Text("This channel is no longer on your radio. Its messages are kept here, but you can't send to it. Add the channel again to pick up the conversation.")
+					.font(.footnote)
+					.foregroundColor(.onSurfaceVariant)
+					.frame(maxWidth: .infinity, alignment: .leading)
+					.padding()
+					.background(Color(UIColor.secondarySystemBackground))
+			} else {
+				TextMessageField(
+					destination: .channel(channel),
+					replyMessageId: $replyMessageId,
+					isFocused: $messageFieldFocused,
+					onMessageSent: {
+						let previousScrollRequest = bottomScrollRequest
+						loadMessages(markReadAfterLoad: routerIsShowingThisChannel())
+						if MessageScrollTracker.shouldFollowSend(
+							scrollRequestChangedDuringLoad: bottomScrollRequest != previousScrollRequest
+						) {
+							bottomScrollRequest &+= 1
+						}
+					}
+				)
+				.fixedSize(horizontal: false, vertical: true)
+			}
+		}
 		}
 		.navigationBarTitleDisplayMode(.inline)
+		.searchable(text: $searchQuery, placement: .navigationBarDrawer(displayMode: .always), prompt: "Find in conversation")
+		.autocorrectionDisabled()
+		.task(id: searchQuery) { await debouncedSearch() }
 		.toolbar {
 			ToolbarItem(placement: .principal) {
 				HStack {
-					CircleText(text: String(channel.index), color: .accentColor, circleSize: 44).fixedSize()
-					Text(String(channel.name ?? "Unknown").camelCaseToWords()).font(.headline)
+					if isArchived {
+						Image(systemName: "archivebox")
+							.accessibilityHidden(true)
+						VStack(alignment: .leading, spacing: 0) {
+							Text(String(channel.name ?? "Unknown")).font(.headline)
+							Text("Archived").font(.caption).foregroundColor(.onSurfaceVariant)
+						}
+						.accessibilityElement(children: .combine)
+					} else {
+						CircleText(text: String(channel.index), color: .accentFill, circleSize: 44).fixedSize()
+						Text(String(channel.name ?? "Unknown")).font(.headline)
+					}
 				}
 			}
 			ToolbarItem(placement: .navigationBarTrailing) {
@@ -431,5 +430,106 @@ struct ChannelMessageList: View {
 				}
 			}
 		}
+	}
+}
+
+// MARK: - Find in conversation
+// Kept in an extension so the search/navigation helpers don't inflate the primary
+// struct body (SwiftLint type_body_length).
+private extension ChannelMessageList {
+	@ViewBuilder var searchBar: some View {
+		MessageSearchBar(
+			matchCount: searchMatches.count,
+			currentIndex: currentMatchIndex,
+			onPrevious: goToPreviousMatch,
+			onNext: goToNextMatch
+		)
+	}
+
+	/// Centers the currently-highlighted message once the list has had a moment to render
+	/// any newly-loaded rows (e.g. after the search window expanded).
+	func scrollToHighlighted(_ proxy: ScrollViewProxy) {
+		guard messageToHighlight > 0 else { return }
+		DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+			withAnimation { proxy.scrollTo(messageToHighlight, anchor: .center) }
+		}
+	}
+
+	/// Debounces search so a full-store scan doesn't run on every keystroke. Cancelled and
+	/// restarted by `.task(id: searchQuery)` whenever the query changes.
+	@MainActor
+	func debouncedSearch() async {
+		// Clearing the field should empty the results immediately, not after the debounce.
+		guard !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+			await runSearch()
+			return
+		}
+		try? await Task.sleep(for: .milliseconds(250))
+		guard !Task.isCancelled else { return }
+		await runSearch()
+	}
+
+	@MainActor
+	func runSearch() async {
+		let query = searchQuery
+		guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+			searchMatches = []
+			currentMatchIndex = -1
+			messageToHighlight = -1
+			return
+		}
+		let actor = searchActor ?? MessageSearchActor(modelContainer: context.container)
+		searchActor = actor
+		do {
+			let matches = try await actor.channelMatches(channelIndex: channel.index, query: query)
+			// A query change or conversation switch can cancel us while the actor fetch runs.
+			guard !Task.isCancelled, query == searchQuery else { return }
+			searchMatches = matches
+			if matches.isEmpty {
+				currentMatchIndex = -1
+				messageToHighlight = -1
+			} else {
+				// Focus the most recent match first.
+				focusMatch(at: matches.count - 1)
+			}
+		} catch {
+			Logger.data.error("Failed to search channel messages: \(error.localizedDescription, privacy: .public)")
+		}
+	}
+
+	@MainActor
+	func focusMatch(at index: Int) {
+		guard searchMatches.indices.contains(index) else { return }
+		currentMatchIndex = index
+		let match = searchMatches[index]
+		ensureLoaded(match: match)
+		withAnimation { messageToHighlight = match.messageId }
+	}
+
+	/// Expand the (newest-first) window until the match is loaded, so it can be scrolled to.
+	@MainActor
+	func ensureLoaded(match: MessageSearchMatch) {
+		if messages.contains(where: { $0.messageId == match.messageId }) { return }
+		do {
+			let needed = try MessageSearch.channelNewerCount(in: context, channelIndex: channel.index, than: match) + 1
+			if needed > messageLimit {
+				messageLimit = ((needed / 100) + 1) * 100
+			}
+			// The match isn't in the current window; reload so it's present to scroll to,
+			// whether or not the window needed expanding.
+			loadMessages(markReadAfterLoad: false)
+		} catch {
+			Logger.data.error("Failed to expand channel window for search: \(error.localizedDescription, privacy: .public)")
+		}
+	}
+
+	func goToNextMatch() {
+		guard !searchMatches.isEmpty else { return }
+		focusMatch(at: currentMatchIndex + 1 >= searchMatches.count ? 0 : currentMatchIndex + 1)
+	}
+
+	func goToPreviousMatch() {
+		guard !searchMatches.isEmpty else { return }
+		focusMatch(at: currentMatchIndex - 1 < 0 ? searchMatches.count - 1 : currentMatchIndex - 1)
 	}
 }

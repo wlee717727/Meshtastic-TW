@@ -40,13 +40,12 @@
 
 相較於上游 Meshtastic-Apple，本分支主要包含：
 
-- **繁體中文（台灣）介面本地化**：更新 `Localizable.xcstrings` 等字串資源，預設顯示繁體中文
-- **用語調整**：依台灣使用者習慣調整部分中文翻譯
-- **Personal Team 真機安裝相容**：調整簽章與 Bundle Identifier 相關設定，方便使用免費 Apple ID（Personal Team）自行安裝到 iPhone
-- **Siri entitlement 防護**：在沒有 Siri capability（例如 Personal Team）時，避免啟動階段因 Siri 授權檢查而崩潰
+- **繁體中文（台灣）介面本地化**：以上游官方的台灣繁中譯文為基礎，補齊缺漏並統一台灣用語，預設顯示繁體中文
+- **用語調整**：發送 → 傳送、數據 → 資料、日誌 → 記錄、在線 → 線上等，可用 `scripts/zh_hant_tw_normalize.py` 重新整理
+- **Personal Team 真機安裝**：沿用上游的 `Config/Local.xcconfig` 簽章機制，免費 Apple ID 也能安裝（不含 Siri、CarPlay 等需付費帳號的功能）
 - **保留原始 Meshtastic 功能架構**：未重新設計 App 導覽或核心功能
 
-> 翻譯工作仍在持續中，部分畫面可能仍顯示英文。歡迎透過 Issue 或 Pull Request 協助改善。
+> 版本更新紀錄請看 [CHANGELOG.md](CHANGELOG.md)。翻譯若有不自然的地方，歡迎透過 Issue 或 Pull Request 協助改善。
 
 ---
 
@@ -106,35 +105,34 @@
 
    > 請開啟 `Meshtastic.xcworkspace`，不要只開 `.xcodeproj`。
 
-3. **設定簽章（Signing & Capabilities）**
+3. **設定簽章**
 
-   在 Xcode 左側選擇 **Meshtastic** target（以及需要的 **WidgetsExtension**、**Meshtastic Watch App** 等 target），於 **Signing & Capabilities**：
+   複製範本，建立只留在您電腦上的簽章設定檔 (Git 不會上傳)：
 
-   - 勾選 **Automatically manage signing**
-   - **Team** 選擇您自己的 Apple ID / 開發團隊
-   - **請勿使用他人的開發者帳號或憑證**
+   ```sh
+   cp Config/Local.xcconfig.example Config/Local.xcconfig
+   ```
 
-4. **修改 Bundle Identifier**
+   用文字編輯器打開 `Config/Local.xcconfig`，改成您自己的資料：
 
-   將 Bundle Identifier 改成**您自己擁有、且全域唯一**的名稱，例如：
+   - `MESHTASTIC_DEVELOPMENT_TEAM`：您的 Team ID (Xcode → Settings → Accounts 可查到)
+   - `MESHTASTIC_BUNDLE_ID_PREFIX`：您自己的唯一名稱，例如 `com.yourname.MeshtasticTW`
+   - `MESHTASTIC_APP_GROUP`：例如 `group.com.yourname.MeshtasticTW`
+   - 使用免費 Apple ID 時，保留範本最後兩行 (`Meshtastic-PersonalTeam.entitlements` 與 `NO_SIRI`)
 
-   - 主 App：`com.yourname.MeshtasticTW`
-   - Widget 擴充：`com.yourname.MeshtasticTW.Widgets`
-   - Watch App：`com.yourname.MeshtasticTW.watchkitapp`
+   所有 target (主 App、小工具、Apple Watch) 會自動套用同一組設定，不必逐一修改。**請勿使用他人的開發者帳號或憑證。**
 
-   各 target 的 Bundle Identifier 需彼此一致、且符合階層關係，否則簽章會失敗。
-
-5. **連接 iPhone 並選擇實機**
+4. **連接 iPhone 並選擇實機**
 
    - 用 USB 連接 iPhone 並解鎖
    - 在 Xcode 上方執行目標選單中，選擇您的 iPhone（不要選 Simulator）
 
-6. **Build & Run**
+5. **Build & Run**
 
    - 選擇 **Meshtastic** scheme
    - 按 **Run（▶）** 編譯並安裝到手機
 
-7. **首次安裝：信任開發者（若系統提示）**
+6. **首次安裝：信任開發者（若系統提示）**
 
    若 iPhone 顯示「未受信任的開發者」，請到：
 
@@ -142,7 +140,7 @@
 
    找到您的 Apple ID / 開發者名稱，點選 **信任**。
 
-8. **（選用）設定 Git Hooks**
+7. **（選用）設定 Git Hooks**
 
    若您要參與開發，可執行：
 
@@ -152,7 +150,7 @@
 
 ### Personal Team 注意事項
 
-使用免費 Apple ID（Personal Team）時，部分 Apple 能力（例如 **Siri**）可能無法啟用。本分支已針對此情況做啟動保護，但**不保證**所有上游功能在 Personal Team 下皆可用。若需完整能力，請使用付費 Apple Developer Program 帳號。
+使用免費 Apple ID（Personal Team）時，Siri、CarPlay、NFC、WeatherKit 等能力無法啟用；用上面的 `NO_SIRI` 設定編譯即可正常安裝，只是少了這些功能。**不保證**所有上游功能在 Personal Team 下皆可用。若需完整能力，請使用付費 Apple Developer Program 帳號。
 
 ---
 
@@ -191,7 +189,7 @@ Apple 要求所有 iOS App 必須經過簽章才能安裝到實機。因此：
 1. Clone 或下載本 Repository
 2. 使用 Xcode 開啟專案
 3. 使用自己的 Apple ID / Apple Developer Team
-4. 修改 Bundle Identifier
+4. 在 `Config/Local.xcconfig` 設定自己的 Team ID 與 Bundle Identifier
 5. Build & Run 至自己的裝置
 
 本專案僅提供完整原始碼，所有使用者需自行完成 Apple 簽名流程。
@@ -238,9 +236,9 @@ This repository is a **Traditional Chinese (Taiwan) localization fork** of the u
 
 **License:** GPL-3.0 — see [`LICENSE`](LICENSE). Please retain the license and copyright notices.
 
-**Main changes in this fork:** zh-Hant-TW UI localization, Personal Team signing compatibility, and startup guards when Siri entitlement is unavailable.
+**Main changes in this fork:** zh-Hant-TW UI localization built on upstream translations with Taiwan terminology, and Personal Team builds through `Config/Local.xcconfig`.
 
-**Installation:** Clone the repo (with submodules), open `Meshtastic.xcworkspace` in Xcode, set your own Apple ID team, change Bundle Identifiers, connect your iPhone, then Build & Run. iOS apps cannot be installed like ordinary files; you must sign the app with your own Apple ID. This project does not provide any developer certificates or team IDs.
+**Installation:** Clone the repo (with submodules), open `Meshtastic.xcworkspace` in Xcode, copy `Config/Local.xcconfig.example` to `Config/Local.xcconfig` and set your own team and bundle ID prefix, connect your iPhone, then Build & Run. iOS apps cannot be installed like ordinary files; you must sign the app with your own Apple ID. This project does not provide any developer certificates or team IDs.
 
 **Contributions:** Issues and pull requests are welcome, especially for translation improvements.
 

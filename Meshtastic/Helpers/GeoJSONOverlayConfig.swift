@@ -11,6 +11,65 @@ struct GeoJSONFeatureCollection: Codable {
 	let features: [GeoJSONFeature]
 }
 
+extension GeoJSONFeatureCollection {
+	/// Reads a feature collection through `JSONSerialization` rather than `JSONDecoder`. The result is
+	/// the same, but a large file loads many times faster: `AnyCodableValue`'s decoder tries each
+	/// type in turn for every number and string, which on a 12 MB file takes seconds.
+	static func parse(_ data: Data) throws -> GeoJSONFeatureCollection {
+		guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+			  let type = root["type"] as? String,
+			  let features = root["features"] as? [[String: Any]] else {
+			throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Not a GeoJSON FeatureCollection"))
+		}
+		let parsed = try features.map { feature -> GeoJSONFeature in
+			guard let geometry = feature["geometry"] as? [String: Any],
+				  let geometryType = geometry["type"] as? String,
+				  let coordinates = geometry["coordinates"] else {
+				throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Feature without geometry"))
+			}
+			var properties: [String: AnyCodableValue]?
+			if let raw = feature["properties"] as? [String: Any] {
+				properties = raw.mapValues(AnyCodableValue.init(jsonObject:))
+			}
+			return GeoJSONFeature(
+				type: feature["type"] as? String ?? "Feature",
+				id: (feature["id"] as? NSNumber).flatMap { Self.isInteger($0) ? $0.intValue : nil },
+				geometry: GeoJSONGeometry(type: geometryType, coordinates: AnyCodableValue(jsonObject: coordinates)),
+				properties: properties
+			)
+		}
+		return GeoJSONFeatureCollection(type: type, features: parsed)
+	}
+
+	fileprivate static func isInteger(_ number: NSNumber) -> Bool {
+		CFNumberIsFloatType(number) == false && CFGetTypeID(number) != CFBooleanGetTypeID()
+	}
+}
+
+extension AnyCodableValue {
+	/// From a value `JSONSerialization` produced.
+	init(jsonObject: Any) {
+		switch jsonObject {
+		case let number as NSNumber:
+			if CFGetTypeID(number) == CFBooleanGetTypeID() {
+				self = .bool(number.boolValue)
+			} else if CFNumberIsFloatType(number) {
+				self = .double(number.doubleValue)
+			} else {
+				self = .int(number.intValue)
+			}
+		case let string as String:
+			self = .string(string)
+		case let array as [Any]:
+			self = .array(array.map(AnyCodableValue.init(jsonObject:)))
+		case let object as [String: Any]:
+			self = .object(object.mapValues(AnyCodableValue.init(jsonObject:)))
+		default:
+			self = .null
+		}
+	}
+}
+
 struct GeoJSONFeature: Codable {
 	let type: String // Always "Feature"
 	let id: Int?
@@ -143,17 +202,38 @@ struct GeoJSONFeature: Codable {
 
 	// MARK: - Computed Rendering Properties
 
-	/// Get effective stroke color (fallback to marker color for points)
-	var effectiveStrokeColor: String {
-		return strokeColor ?? markerColor ?? "#000000"
+	/// A generic `color` property, used by some producers (e.g. the Meshtastic Site Planner's coverage
+	/// export) instead of the simplestyle `fill`/`stroke` keys. Fallback for both stroke and fill.
+	var color: String? {
+		if case .string(let value) = properties?["color"] {
+			return value
+		}
+		return nil
 	}
 
-	/// Get effective fill color (fallback to stroke color if fill opacity > 0)
+	/// Get effective stroke color (falls back to `color`, then marker color).
+	var effectiveStrokeColor: String {
+		return strokeColor ?? color ?? markerColor ?? "#000000"
+	}
+
+	/// Get effective fill color (falls back to `color`, then the stroke color).
 	var effectiveFillColor: String {
-		if fillOpacity > 0 {
-			return fillColor ?? effectiveStrokeColor
-		}
-		return "#000000"
+		return fillColor ?? color ?? effectiveStrokeColor
+	}
+
+	/// True when `fill-opacity` was explicitly provided in the feature's properties.
+	private var hasExplicitFillOpacity: Bool {
+		if case .double = properties?["fill-opacity"] { return true }
+		if case .int = properties?["fill-opacity"] { return true }
+		return false
+	}
+
+	/// Fill opacity to render with. Honors an explicit `fill-opacity` (including `0` for "no fill");
+	/// otherwise, when the feature carries a fill/`color`, defaults to a visible value so colored
+	/// polygons (e.g. coverage contours) actually fill instead of rendering as bare outlines.
+	var effectiveFillOpacity: Double {
+		if hasExplicitFillOpacity { return fillOpacity }
+		return (fillColor != nil || color != nil) ? 0.35 : 0.0
 	}
 
 	/// Convert marker size to point radius
@@ -163,6 +243,19 @@ struct GeoJSONFeature: Codable {
 		case "medium": return 8.0
 		case "large": return 12.0
 		default: return 4.0
+		}
+	}
+
+	/// Coordinates to draw as map markers. A Point yields one coordinate; a MultiPoint yields
+	/// one per sub-coordinate. Empty for every other geometry type (those render as overlays).
+	var markerCoordinates: [CLLocationCoordinate2D] {
+		switch geometry.type.lowercased() {
+		case "point":
+			return geometry.coordinates.toCoordinate().map { [$0] } ?? []
+		case "multipoint":
+			return geometry.coordinates.toCoordinates()
+		default:
+			return []
 		}
 	}
 }
@@ -243,14 +336,18 @@ struct GeoJSONStyledFeature: Identifiable {
 
 	/// Get stroke color with opacity
 	var strokeColor: Color {
-		return Color(hex: feature.effectiveStrokeColor).opacity(feature.strokeOpacity)
+		return Color(css: feature.effectiveStrokeColor).opacity(feature.strokeOpacity)
 	}
 
 	/// Get fill color with opacity
 	var fillColor: Color {
-		return Color(hex: feature.effectiveFillColor).opacity(feature.fillOpacity)
+		return Color(css: feature.effectiveFillColor).opacity(feature.effectiveFillOpacity)
 	}
 }
+
+// A styled feature is built once, with its overlay, and never changed after, so it may be built on a
+// background thread and handed to the main one.
+extension GeoJSONStyledFeature: @unchecked Sendable {}
 
 struct GeoJSONGeometry: Codable {
 	let type: String // "Point", "LineString", "Polygon", etc.
@@ -353,5 +450,12 @@ enum AnyCodableValue: Codable {
 			return CLLocationCoordinate2D(latitude: lat, longitude: lon)
 		}
 		return nil
+	}
+
+	/// Convert a MultiPoint-style array of [lon, lat] pairs to coordinates.
+	/// Malformed entries are skipped rather than failing the whole set.
+	func toCoordinates() -> [CLLocationCoordinate2D] {
+		guard case .array(let items) = self else { return [] }
+		return items.compactMap { $0.toCoordinate() }
 	}
 }

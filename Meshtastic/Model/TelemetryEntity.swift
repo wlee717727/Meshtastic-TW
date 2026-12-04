@@ -41,6 +41,16 @@ final class TelemetryEntity {
 	var powerCh2Voltage: Float?
 	var powerCh3Current: Float?
 	var powerCh3Voltage: Float?
+	var powerCh4Current: Float?
+	var powerCh4Voltage: Float?
+	var powerCh5Current: Float?
+	var powerCh5Voltage: Float?
+	var powerCh6Current: Float?
+	var powerCh6Voltage: Float?
+	var powerCh7Current: Float?
+	var powerCh7Voltage: Float?
+	var powerCh8Current: Float?
+	var powerCh8Voltage: Float?
 	var radiation: Float?
 	var rainfall1H: Float?
 	var rainfall24H: Float?
@@ -60,7 +70,36 @@ final class TelemetryEntity {
 	var windLull: Float?
 	var windSpeed: Float?
 
-	// Relationship
+	// MARK: - Air Quality Metrics
+	// Particulate matter concentrations (µg/m³) from the firmware's AirQualityMetrics telemetry
+	// variant (metricsType 3), persisted like the other environment telemetry fields. See issue #2040.
+	var pm10Standard: UInt32?
+	var pm25Standard: UInt32?
+	var pm100Standard: UInt32?
+	var pm10Environmental: UInt32?
+	var pm25Environmental: UInt32?
+	var pm100Environmental: UInt32?
+	/// CO2 in ppm, from the same AirQualityMetrics variant (design#53).
+	var co2: UInt32?
+
+	// MARK: - Host Metrics
+	// From Linux meshtasticd nodes (metricsType 5). The host's uptime goes in `uptimeSeconds`.
+	// Load averages are in hundredths, as the firmware sends them.
+	var hostFreeMemoryBytes: Int64?
+	var hostDiskFree1Bytes: Int64?
+	var hostDiskFree2Bytes: Int64?
+	var hostDiskFree3Bytes: Int64?
+	var hostLoad1: Int32?
+	var hostLoad5: Int32?
+	var hostLoad15: Int32?
+	var hostUserString: String?
+
+	/// The node this reading belongs to. New rows are found by this number rather than through
+	/// `nodeTelemetry`: setting the relationship makes SwiftData load every telemetry row the
+	/// node has to update the inverse array, on each insert. See `TelemetryEntity+NodeNum.swift`.
+	var nodeNum: Int64 = 0
+
+	// Relationship. Only rows saved before `nodeNum` existed still use it; new rows leave it nil.
 	var nodeTelemetry: NodeInfoEntity?
 
 	// Computed property

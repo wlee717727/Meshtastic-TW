@@ -150,37 +150,3 @@ enum SerialModeTypes: Int, CaseIterable, Identifiable {
 		}
 	}
 }
-
-enum SerialTimeoutIntervals: Int, CaseIterable, Identifiable {
-
-	case unset = 0
-	case oneSecond = 1
-	case fiveSeconds = 5
-	case tenSeconds = 10
-	case fifteenSeconds = 15
-	case thirtySeconds = 30
-	case oneMinute = 60
-	case fiveMinutes = 300
-
-	var id: Int { self.rawValue }
-	var description: String {
-		switch self {
-		case .unset:
-			return "Unset".localized
-		case .oneSecond:
-			return "One Second".localized
-		case .fiveSeconds:
-			return "Five Seconds".localized
-		case .tenSeconds:
-			return "Ten Seconds".localized
-		case .fifteenSeconds:
-			return "Fifteen Seconds".localized
-		case .thirtySeconds:
-			return "Thirty Seconds".localized
-		case .oneMinute:
-			return "One Minute".localized
-		case .fiveMinutes:
-			return "Five Minutes".localized
-		}
-	}
-}

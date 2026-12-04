@@ -30,8 +30,12 @@ struct AppLog: View {
 	@State private var lastStreamScroll = Date.distantPast
 	@StateObject private var streamModel = PacketStreamModel()
 	@Environment(\.scenePhase) private var scenePhase
+	@Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
-	private var idiom: UIUserInterfaceIdiom { UIDevice.current.userInterfaceIdiom }
+	/// Table on iPhone shows only its first column, even in a regular size class.
+	private var showsWideTable: Bool {
+		horizontalSizeClass == .regular && UIDevice.current.userInterfaceIdiom != .phone
+	}
 	/// Fixed ISO 8601-style timestamp in local time, e.g. "2026-05-29 09:37:16.305".
 	/// `en_US_POSIX` keeps the format literal and locale-independent so log lines stay
 	/// sortable and unambiguous regardless of device region.
@@ -81,7 +85,7 @@ struct AppLog: View {
 			 }
 			selectedLog = log
 		}
-		.sheet(isPresented: $isEditingFilters) {
+		.hostedSheet(isPresented: $isEditingFilters) {
 			AppLogFilter(
 				categories: $categories,
 				levels: $levels,
@@ -90,9 +94,10 @@ struct AppLog: View {
 				levelsExpanded: $levelsExpanded
 			)
 		}
-		.sheet(item: $selectedLog, onDismiss: didDismiss) { log in
+		.hostedSheet(item: $selectedLog, onDismiss: didDismiss) { log in
 			LogDetail(log: log)
 				.padding()
+				.trackScreen(.logDetail)
 		}
 		.task {
 			logs = await searchAppLogs()
@@ -110,7 +115,7 @@ struct AppLog: View {
 			isPresented: $isExporting,
 			document: CsvDocument(emptyCsv: exportString),
 			contentType: .commaSeparatedText,
-			defaultFilename: String("Meshtastic Application Logs \(Date.now.exportTimestamp)"),
+			defaultFilename: CsvDocument.exportFilename("Meshtastic Application Logs \(Date.now.exportTimestamp)"),
 			onCompletion: { result in
 				switch result {
 				case .success:
@@ -135,6 +140,7 @@ struct AppLog: View {
 					}) {
 						Image(systemName: "arrow.clockwise.circle")
 					}
+					.accessibilityLabel(String(localized: "Refresh logs", comment: "VoiceOver label for the refresh application logs button"))
 				}
 			}
 #endif
@@ -154,6 +160,8 @@ struct AppLog: View {
 					}) {
 						Image(systemName: "square.and.arrow.down")
 					}
+					.hostedWindowOnly()
+					.accessibilityLabel(String(localized: "Export logs as CSV", comment: "VoiceOver label for the export application logs to CSV button"))
 				}
 			}
 		}
@@ -161,10 +169,10 @@ struct AppLog: View {
 	private var mainLogView: some View {
 		HStack {
 
-			if idiom == .phone {
-				phoneLogTable
-			} else {
+			if showsWideTable {
 				desktopLogTable
+			} else {
+				phoneLogTable
 			}
 		}
 	}
@@ -284,12 +292,11 @@ struct AppLog: View {
 		}
 	}
 
-	/// One streamed log row. Phone uses the compact composed-message row (matching the
-	/// phone Table); iPad/macCatalyst mirror the Mac log Table's Time/Level/Category/Message
-	/// columns so the streaming view matches the existing desktop log layout.
+	/// One streamed log row. Compact width uses the composed-message row. Regular width
+	/// mirrors the desktop log table's timestamp and message columns.
 	@ViewBuilder
 	private func streamRow(_ value: OSLogEntryLog) -> some View {
-		if idiom == .phone {
+		if horizontalSizeClass != .regular {
 			Text(value.composedMessage)
 				.foregroundStyle(value.level.color)
 				.font(.caption)
@@ -310,9 +317,8 @@ struct AppLog: View {
 		}
 	}
 
-	/// Live packet stream view, used for both phone and iPad/macCatalyst. The surrounding
-	/// scroll/auto-scroll/pause/empty infrastructure is shared; only the row layout differs
-	/// per idiom (see `streamRow`).
+	/// Live packet stream view. The scroll, auto-scroll, pause, and empty state are shared.
+	/// The row layout follows the width available now (see `streamRow`).
 	private var packetStreamView: some View {
 		let entries = searchText.isEmpty
 			? streamModel.visibleEntries
@@ -324,6 +330,13 @@ struct AppLog: View {
 						streamRow(value)
 							.contentShape(Rectangle())
 							.onTapGesture { selectedLog = value }
+							.accessibilityElement(children: .combine)
+							.accessibilityLabel(value.composedMessage)
+							.accessibilityValue(Self.logDateFormatter.string(from: value.date))
+							.accessibilityAddTraits(.isButton)
+							.accessibilityAction {
+								selectedLog = value
+							}
 					}
 					Color.clear
 						.frame(height: 1)
@@ -332,7 +345,7 @@ struct AppLog: View {
 				.padding(.horizontal, 8)
 			}
 			.monospaced()
-			.scrollDismissesKeyboard(.immediately)
+			.dismissesKeyboardOnScroll()
 			.overlay {
 				if entries.isEmpty {
 					ContentUnavailableView("Waiting for packets…", systemImage: "dot.radiowaves.left.and.right")
@@ -349,6 +362,7 @@ struct AppLog: View {
 								.padding(.vertical, 5)
 						}
 						.buttonStyle(.borderedProminent)
+						.tint(.accentFill)
 					}
 					// Filter button — also the way back to turn Packet Stream off.
 					Button {
@@ -396,7 +410,12 @@ extension AppLog {
 			/// Create an array of predicates to hold our AND predicates
 			var predicates: [NSPredicate] = []
 			/// Subsystem Predicate
-			let subsystemPredicate = NSPredicate(format: "subsystem IN %@", ["com.apple.SwiftUI", "com.apple.coredata", "gvh.MeshtasticClient"])
+			/// Take the app's subsystem from the bundle rather than hard-coding it: `Logger` builds every
+			/// category with `Bundle.main.bundleIdentifier`, so a hard-coded value silently filters out all
+			/// of the app's own entries in any build whose bundle id differs (a contributor signing with
+			/// their own team, for instance).
+			let appSubsystem = Bundle.main.bundleIdentifier ?? "gvh.MeshtasticClient"
+			let subsystemPredicate = NSPredicate(format: "subsystem IN %@", ["com.apple.SwiftUI", "com.apple.coredata", appSubsystem])
 			predicates.append(subsystemPredicate)
 			/// Categories
 			if categories.count > 0 {

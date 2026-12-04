@@ -19,7 +19,8 @@ extension MetricsSeriesList {
 				keyPath: \.temperature,
 				name: "Temperature",
 				abbreviatedName: "Temp",
-				minumumYAxisSpan: 50.0,
+				unit: "°",
+				axis: .temperature,
 				conversion: { t in t.map { Float($0.localeTemperature()) } },
 				foregroundStyle: { chartRange in
 					let locale = NSLocale.current as NSLocale
@@ -34,9 +35,8 @@ extension MetricsSeriesList {
 					if let temperature {
 						AreaMark(
 							x: .value("Time", time),
-							yStart: .value(series.abbreviatedName, chartRange?.lowerBound.doubleValue ?? 0.0),
-							yEnd: .value(
-								series.abbreviatedName, temperature.localeTemperature())
+							yStart: .value(series.abbreviatedName, chartRange?.lowerBound ?? 0),
+							yEnd: .value(series.abbreviatedName, temperature)
 						)
 						.interpolationMethod(.catmullRom)
 						.foregroundStyle(by: .value("Series", series.abbreviatedName))
@@ -45,8 +45,7 @@ extension MetricsSeriesList {
 						.opacity(0.6)
 						LineMark(
 							x: .value("Time", time),
-							y: .value(
-								series.abbreviatedName, temperature.localeTemperature())
+							y: .value(series.abbreviatedName, temperature)
 						)
 						.interpolationMethod(.catmullRom)
 						.foregroundStyle(by: .value("Series", series.abbreviatedName))
@@ -61,7 +60,8 @@ extension MetricsSeriesList {
 				keyPath: \.relativeHumidity,
 				name: "Relative Humidity",
 				abbreviatedName: "Hum",
-				initialYAxisRange: 0.0...100.0,
+				unit: "%",
+				axis: .percent,
 				foregroundStyle: { _ in
 						.linearGradient(
 							colors: [Color(UIColor.purple.darker(componentDelta: 0.2)), .purple],
@@ -86,7 +86,8 @@ extension MetricsSeriesList {
 				keyPath: \.dewPoint,
 				name: "Dew Point",
 				abbreviatedName: "Dew",
-				minumumYAxisSpan: 50.0,
+				unit: "°",
+				axis: .temperature,
 				conversion: { t in t.map { Float($0.localeTemperature()) } },
 				strokeStyle: StrokeStyle(lineWidth: 4, dash: [2, 2]),
 				foregroundStyle: { chartRange in
@@ -102,8 +103,7 @@ extension MetricsSeriesList {
 					if let dewPoint {
 						LineMark(
 							x: .value("Time", time),
-							y: .value(
-								series.abbreviatedName, dewPoint.localeTemperature())
+							y: .value(series.abbreviatedName, dewPoint)
 						)
 						.interpolationMethod(.catmullRom)
 						.foregroundStyle(by: .value("Series", series.abbreviatedName))
@@ -118,6 +118,8 @@ extension MetricsSeriesList {
 				keyPath: \.barometricPressure,
 				name: "Barometric Pressure",
 				abbreviatedName: "Bar",
+				unit: "hPa",
+				axis: .pressure,
 				visible: false,
 				foregroundStyle: { _ in
 						.linearGradient(
@@ -144,10 +146,12 @@ extension MetricsSeriesList {
 				keyPath: \.iaq,
 				name: "Indoor Air Quality",
 				abbreviatedName: "IAQ",
+				axis: .zeroBased("iaq"),
 				visible: false,
 				foregroundStyle: { _ in .gray },
 				chartBody: { series, _, time, iaq in
-					if let iaq {
+					// A negative value can only come from a bad packet, and has no IAQ band.
+					if let iaq, iaq >= 0 {
 						let iaqEnum = Iaq.getIaq(for: Int(iaq))
 						PointMark(
 							x: .value("Time", time),
@@ -172,6 +176,8 @@ extension MetricsSeriesList {
 				keyPath: \.lux,
 				name: "Lux",
 				abbreviatedName: "Lux",
+				unit: "lx",
+				axis: .zeroBased("lux"),
 				visible: false,
 				foregroundStyle: { _ in
 						.linearGradient(
@@ -198,6 +204,8 @@ extension MetricsSeriesList {
 				keyPath: \.whiteLux,
 				name: "White Lux",
 				abbreviatedName: "White",
+				unit: "lx",
+				axis: .zeroBased("lux"),
 				visible: false,
 				foregroundStyle: { _ in
 						.linearGradient(
@@ -224,6 +232,8 @@ extension MetricsSeriesList {
 				keyPath: \.uvLux,
 				name: "UV Lux",
 				abbreviatedName: "UV",
+				unit: "lx",
+				axis: .zeroBased("lux"),
 				visible: false,
 				foregroundStyle: { _ in
 						.linearGradient(
@@ -250,6 +260,8 @@ extension MetricsSeriesList {
 				keyPath: \.irLux,
 				name: "IR Lux",
 				abbreviatedName: "IR",
+				unit: "lx",
+				axis: .zeroBased("lux"),
 				visible: false,
 				foregroundStyle: { _ in
 						.linearGradient(
@@ -276,7 +288,8 @@ extension MetricsSeriesList {
 				keyPath: \.radiation,
 				name: "Radiation",
 				abbreviatedName: "☢️",
-				minumumYAxisSpan: 20.0,
+				unit: "µR/h",
+				axis: .zeroBased("radiation"),
 				visible: false,
 				foregroundStyle: { _ in
 						.linearGradient(
@@ -303,6 +316,13 @@ extension MetricsSeriesList {
 				keyPath: \.windSpeedAndDirection,
 				name: "Wind Speed/Direction",
 				abbreviatedName: "Speed/Dir",
+				unit: MetricsLocaleUnits.windSpeedLabel,
+				axis: .zeroBased("wind"),
+				conversion: { wind in
+					wind.map {
+						WindSpeedAndDirection(windSpeed: MetricsLocaleUnits.windSpeed(fromMetersPerSecond: $0.windSpeed), windDirection: $0.windDirection)
+					}
+				},
 				visible: false,
 				foregroundStyle: { _ in
 						.linearGradient(
@@ -343,6 +363,9 @@ extension MetricsSeriesList {
 				keyPath: \.rainfall1H,
 				name: "Rainfall 1H",
 				abbreviatedName: "Rain 1H",
+				unit: MetricsLocaleUnits.lengthLabel,
+				axis: .zeroBased("rain"),
+				conversion: { rain in rain.map { MetricsLocaleUnits.length(fromMillimeters: $0) } },
 				visible: false,
 				foregroundStyle: { _ in
 						.linearGradient(
@@ -369,6 +392,9 @@ extension MetricsSeriesList {
 				keyPath: \.rainfall24H,
 				name: "Rainfall 24H",
 				abbreviatedName: "Rain 24H",
+				unit: MetricsLocaleUnits.lengthLabel,
+				axis: .zeroBased("rain"),
+				conversion: { rain in rain.map { MetricsLocaleUnits.length(fromMillimeters: $0) } },
 				visible: false,
 				foregroundStyle: { _ in
 						.linearGradient(
@@ -394,7 +420,10 @@ extension MetricsSeriesList {
 				id: "weight",
 				keyPath: \.weight,
 				name: "Weight",
-				abbreviatedName: "kg",
+				abbreviatedName: "Weight",
+				unit: MetricsLocaleUnits.massLabel,
+				axis: .padded("weight"),
+				conversion: { weight in weight.map { MetricsLocaleUnits.mass(fromKilograms: $0) } },
 				visible: false,
 				foregroundStyle: { _ in
 						.linearGradient(
@@ -421,6 +450,9 @@ extension MetricsSeriesList {
 				keyPath: \.distance,
 				name: "Distance",
 				abbreviatedName: "Dist",
+				unit: MetricsLocaleUnits.lengthLabel,
+				axis: .padded("distance"),
+				conversion: { distance in distance.map { MetricsLocaleUnits.length(fromMillimeters: $0) } },
 				visible: false,
 				foregroundStyle: { _ in
 						.linearGradient(
@@ -447,6 +479,9 @@ extension MetricsSeriesList {
 				keyPath: \.soilTemperature,
 				name: "Soil Temperature",
 				abbreviatedName: "Soil Temp",
+				unit: "°",
+				axis: .temperature,
+				conversion: { t in t.map { Float($0.localeTemperature()) } },
 				visible: false,
 				foregroundStyle: { _ in
 						.linearGradient(
@@ -467,12 +502,14 @@ extension MetricsSeriesList {
 					}
 				}),
 
-			// Soil Temperature
+			// Soil Moisture
 			MetricsChartSeries(
 				id: "soilMoisture",
 				keyPath: \.soilMoisture,
 				name: "Soil Moisture",
 				abbreviatedName: "Moist",
+				unit: "%",
+				axis: .percent,
 				visible: false,
 				foregroundStyle: { _ in
 						.linearGradient(

@@ -13,8 +13,6 @@ struct MetricsColumnDetail: View {
 
 	@State private var currentDetent = PresentationDetent.medium
 
-	@Environment(\.dismiss) private var dismiss
-	
 	enum ViewOption: String, CaseIterable, Identifiable {
 		case chart = "Chart"
 		case table = "Table"
@@ -25,7 +23,7 @@ struct MetricsColumnDetail: View {
 	@State private var selectedView: ViewOption = .chart
 	
 	var body: some View {
-		NavigationStack {
+		SheetNavigationStack {
 			Form {
 				Section {
 					Picker("", selection: $selectedView) {
@@ -59,6 +57,13 @@ struct MetricsColumnDetail: View {
 							.onTapGesture {
 								seriesList.toggleVisibity(for: series)
 							}
+							.accessibilityElement(children: .combine)
+							.accessibilityLabel(series.name)
+							.accessibilityValue(series.visible ? String(localized: "Visible") : String(localized: "Hidden"))
+							.accessibilityAddTraits(.isButton)
+							.accessibilityAction {
+								seriesList.toggleVisibity(for: series)
+							}
 					}
 				case .table:
 					ForEach(columnList.columns) { column in
@@ -74,27 +79,21 @@ struct MetricsColumnDetail: View {
 								columnList.objectWillChange.send()
 								columnList.toggleVisibity(for: column)
 							}
+							.accessibilityElement(children: .combine)
+							.accessibilityLabel(column.name)
+							.accessibilityValue(column.visible ? String(localized: "Visible") : String(localized: "Hidden"))
+							.accessibilityAddTraits(.isButton)
+							.accessibilityAction {
+								columnList.objectWillChange.send()
+								columnList.toggleVisibity(for: column)
+							}
 					}
 				}
 			}
 			.listStyle(.insetGrouped)
 			.listSectionSpacing(12)
+			.sheetCloseButton()
 		}
-		#if targetEnvironment(macCatalyst)
-		.overlay(alignment: .topLeading) {
-			Button {
-				dismiss()
-			} label: {
-				Image(systemName: "xmark.circle.fill")
-					.font(.system(size: 34))
-					.symbolRenderingMode(.palette)
-					.foregroundStyle(.white, Color(.systemGray3))
-			}
-			.buttonStyle(.plain)
-			.padding(.top, 12)
-			.padding(.leading, 14)
-		}
-		#endif
 		.presentationDetents([.medium, .large], selection: $currentDetent)
 		.presentationContentInteraction(.scrolls)
 		#if !targetEnvironment(macCatalyst)

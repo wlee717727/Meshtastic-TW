@@ -13,7 +13,7 @@ import OSLog
 
 class MeshtasticAppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterDelegate, ObservableObject {
 
-	var router: Router?
+	var appState: AppState?
 
 	func application(_ application: UIApplication, willFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
 		Bundle.MeshtasticTW.applyTraditionalChineseDefaultAtLaunch()
@@ -36,6 +36,10 @@ class MeshtasticAppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificat
 		}
 #endif
 		UNUserNotificationCenter.current().delegate = self
+		// Widget snapshots: subscribe to message changes so widgets refresh on
+		// ingest and mark-read.
+		WidgetDataBroker.shared.start()
+		MeshLiveActivityManager.shared.start()
 		let locationsHandler = LocationsHandler.shared
 		locationsHandler.startLocationUpdates()
 		// If a background activity session was previously active, reinstantiate it after the background launch.
@@ -47,11 +51,14 @@ class MeshtasticAppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificat
 			TAKServerManager.shared.initializeOnStartup()
 		}
 		// Request Siri authorization so intent donations work and CarPlay messaging is available.
-		#if !targetEnvironment(macCatalyst)
+		// NO_SIRI builds are signed without the Siri entitlement, and the request crashes without it.
+		#if !targetEnvironment(macCatalyst) && !NO_SIRI
 		#if targetEnvironment(simulator)
 		Logger.services.info("Skipping Siri authorization request in simulator benchmark harness")
 		#else
-		SiriEntitlement.requestAuthorizationIfAvailable()
+		INPreferences.requestSiriAuthorization { status in
+			Logger.services.info("Siri authorization status: \(String(describing: status))")
+		}
 		#endif
 		#endif
 		return true
@@ -70,6 +77,7 @@ class MeshtasticAppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificat
 	private func markCarPlayMessagesAsRead(conversationId: String) {
 		let context = PersistenceController.shared.context
 		do {
+			var readMessageIDs = [Int64]()
 			if conversationId.hasPrefix("dm-"), let nodeNum = Int64(conversationId.replacingOccurrences(of: "dm-", with: "")) {
 				let descriptor = FetchDescriptor<MessageEntity>(
 					predicate: #Predicate { message in
@@ -77,8 +85,12 @@ class MeshtasticAppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificat
 					}
 				)
 				let messages = try context.fetch(descriptor)
-				for message in messages {
+				// toUser != nil: this is a DM conversation — without the filter,
+				// reading a DM aloud also silently marked the sender's unread
+				// CHANNEL messages as read.
+				for message in messages where message.toUser != nil {
 					message.read = true
+					readMessageIDs.append(message.messageId)
 				}
 			} else if conversationId.hasPrefix("channel-"), let channelIndex = Int32(conversationId.replacingOccurrences(of: "channel-", with: "")) {
 				let descriptor = FetchDescriptor<MessageEntity>(
@@ -89,11 +101,19 @@ class MeshtasticAppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificat
 				let messages = try context.fetch(descriptor)
 				for message in messages where message.toUser == nil {
 					message.read = true
+					readMessageIDs.append(message.messageId)
 				}
 			}
 			if context.hasChanges {
 				try context.save()
 				Logger.services.info("🚗 [CarPlay] Marked messages as read for \(conversationId, privacy: .public)")
+				// Match the in-app mark-read paths: clear delivered notifications for
+				// the read messages and tell unread surfaces (app badge via
+				// MeshtasticApp's observer, CarPlay templates) to refresh — this
+				// previously left the badge and CarPlay rows stale until the app
+				// next became active.
+				LocalNotificationManager().cancelNotificationsForMessageIds(readMessageIDs)
+				NotificationCenter.default.post(name: .meshMessagesDidChange, object: nil)
 			}
 		} catch {
 			Logger.services.error("🚗 [CarPlay] Failed to mark messages as read: \(error.localizedDescription, privacy: .public)")
@@ -126,8 +146,8 @@ class MeshtasticAppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificat
 				markCarPlayMessagesAsRead(conversationId: threadId)
 			}
 		case "messageNotification.thumbsUpAction":
-			if let channel = userInfo["channel"] as? Int32,
-			   let replyID = userInfo["messageId"] as? Int64 {
+			if let replyID = userInfo["replyMessageId"] as? Int64 ?? userInfo["messageId"] as? Int64,
+			   let channel = ChannelConversations.replyChannel(forMessageId: replyID, in: PersistenceController.shared.context) {
 				Task {
 					do {
 						try await AccessoryManager.shared.sendMessage(
@@ -144,8 +164,8 @@ class MeshtasticAppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificat
 				}
 			}
 		case "messageNotification.thumbsDownAction":
-			if let channel = userInfo["channel"] as? Int32,
-			   let replyID = userInfo["messageId"] as? Int64 {
+			if let replyID = userInfo["replyMessageId"] as? Int64 ?? userInfo["messageId"] as? Int64,
+			   let channel = ChannelConversations.replyChannel(forMessageId: replyID, in: PersistenceController.shared.context) {
 				Task {
 					do {
 						try await AccessoryManager.shared.sendMessage(
@@ -163,8 +183,8 @@ class MeshtasticAppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificat
 			}
 		case "messageNotification.replyInputAction":
 			if let userInput = (response as? UNTextInputNotificationResponse)?.userText,
-			   let channel = userInfo["channel"] as? Int32,
-			   let replyID = userInfo["messageId"] as? Int64 {
+			   let replyID = userInfo["replyMessageId"] as? Int64 ?? userInfo["messageId"] as? Int64,
+			   let channel = ChannelConversations.replyChannel(forMessageId: replyID, in: PersistenceController.shared.context) {
 				Task {
 					do {
 						try await AccessoryManager.shared.sendMessage(
@@ -189,7 +209,13 @@ class MeshtasticAppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificat
 		   let deepLink = userInfo["path"] as? String,
 		   let url = URL(string: deepLink) {
 			Logger.services.info("userNotificationCenter didReceiveResponse handling deeplink: \(targetValue, privacy: .public) \(deepLink, privacy: .public)")
-			router?.route(url: url)
+			if url.scheme == "meshtastic" {
+				appState?.pendingRoute = PendingRoute(url: url)
+			} else if targetValue == FirmwareUpdateNotifier.flasherTarget && url.absoluteString == FirmwareUpdateNotifier.flasherPath {
+				UIApplication.shared.open(url)
+			} else {
+				Logger.services.error("Unsupported notification response URL: \(deepLink, privacy: .public)")
+			}
 		} else {
 			Logger.services.error("Failed to handle notification response: \(userInfo, privacy: .public)")
 		}

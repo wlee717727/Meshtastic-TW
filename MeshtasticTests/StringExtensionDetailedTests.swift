@@ -84,18 +84,6 @@ struct StringEmojiDetectionDetailedTests {
 @Suite("String Manipulation")
 struct StringManipulationTests {
 
-	@Test func camelCaseToWords_simple() {
-		#expect("helloWorld".camelCaseToWords() == "hello World")
-	}
-
-	@Test func camelCaseToWords_multipleWords() {
-		#expect("myVariableName".camelCaseToWords() == "my Variable Name")
-	}
-
-	@Test func camelCaseToWords_acronym() {
-		#expect("parseHTMLContent".camelCaseToWords() == "parse HTML Content")
-	}
-
 	@Test func length() {
 		#expect("Hello".length == 5)
 		#expect("".length == 0)
@@ -204,7 +192,13 @@ struct BundleExtensionDetailedTests {
 struct IntervalConfigurationDetailedTests {
 
 	@Test func allCases_count() {
-		#expect(IntervalConfiguration.allCases.count == 10)
+		// Bump when a case is added — this is the guard that it was considered. The count alone
+		// would still pass if a case were swapped for an unrelated one, so the newest are
+		// named outright.
+		#expect(IntervalConfiguration.allCases.count == 15)
+		#expect(IntervalConfiguration.allCases.contains(.trafficPositionDedup))
+		#expect(IntervalConfiguration.allCases.contains(.trafficRateLimitWindow))
+		#expect(IntervalConfiguration.allCases.contains(.waitBluetooth))
 	}
 
 	@Test func all_returnsAllFixedCases() {
